@@ -20,3 +20,21 @@ c1 = 10% of ceiling, c4 = 11%, prefill = 15%. Profile (earlier): ~55 ms of GPU w
 Python/launch overhead -> decode graphs first.
 Memory: 4 slots x 16K mirror leaves <0.5 GiB free per card; the allocator hit (recovered) OOMs during
 prefill. Constraint for later levers.
+| base-B | 6.01 | 9.58 | 13.77 | 408 | 325 | 11.13, 10.81 |
+
+Noise A vs B: c1 1.3%, c4 2.1%.
+
+### 22:29 eager-v2: graph-safe decode path, still eager (b7247c1)
+Change: decode attention with fixed shapes (ring near segment, masked mirror far segment, staged host writes,
+one flush per step) replacing per-slot variable-length gathers. Prerequisite for graphs.
+| run | c1 | c2 | c4 | prefill 2K | prefill 16K |
+|---|---:|---:|---:|---:|---:|
+| ctl-1 | 6.28 | 10.29 | 15.57 | 407 | 325 |
+| ctl-2 | 6.26 | 10.18 | 15.40 | 407 | 325 |
+Verdict: kept (c1 +4%, c2 +7%, c4 +13% vs baseline; prefill unchanged). Parity test passes.
+
+### 22:35 graphs (CUDA graphs per device segment, per slot tuple)
+graphs-1: **OOM on cuda:1** during the bench's prefill: 240 MiB of private graph pools on top of 4 slots x 16K
+mirror (11.13 GiB peak before graphs). Fix (not a separate lever): all graphs share one pool per device.
+Functional check before the bench: greedy text identical to eager, logits within the eager-vs-eager
+nondeterminism (0.1, index_add atomics).
