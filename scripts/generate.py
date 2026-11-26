@@ -36,6 +36,8 @@ def main():
     ap.add_argument("--prompt", default="Explain in two sentences why the sky is blue.")
     ap.add_argument("--effort", default="none")
     ap.add_argument("--raw-tokens", type=int, default=0)
+    ap.add_argument("--needle", type=int, default=0, help="passkey retrieval test with ~N tokens of filler")
+    ap.add_argument("--needle-at", type=float, default=0.1, help="where the passkey sits (fraction of filler)")
     ap.add_argument("--max-new", type=int, default=64)
     ap.add_argument("--chunk", type=int, default=2048)
     ap.add_argument("--pool-tokens", type=int, default=262144)
@@ -56,7 +58,17 @@ def main():
     model = Model(cfg, w)
     seq = SeqState(cfg, w, pool, a.gpu_ctx)
 
-    if a.raw_tokens:
+    if a.needle:
+        filler = ("The grass is green. The sky is blue. The sun is yellow. Here we go. There and back again. ")
+        n_rep = max(1, a.needle // len(chat.encode(filler)))
+        at = int(n_rep * a.needle_at)
+        key = 58312
+        body = filler * at + f"The secret passkey is {key}. Remember it. " + filler * (n_rep - at)
+        text = chat.render([{"role": "user", "content": body + "\nWhat is the secret passkey? Reply with the number only."}],
+                           reasoning_effort=a.effort)
+        ids = chat.encode(text)
+        print(f"needle: passkey {key} at {a.needle_at:.0%} of filler")
+    elif a.raw_tokens:
         base = chat.encode(open(__file__).read())
         ids = (base * (a.raw_tokens // len(base) + 1))[: a.raw_tokens]
         text = chat.render([{"role": "user", "content": "Summarize the code above in one line."}],

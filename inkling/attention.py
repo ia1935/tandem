@@ -4,6 +4,9 @@ Queries are grouped by KV head: q [nkv, R, hd] with R = n_rep * T, row r = g * T
 A partial over a key segment is (m, l, acc): running max, normalizer, unnormalized output, all fp32.
 The sink is the initial partial: m = sink logit, l = 1, acc = 0 (it absorbs mass and adds no value).
 """
+import os
+import sys
+
 import torch
 
 BF = torch.bfloat16
@@ -50,6 +53,11 @@ def blocked(q, K, V, scale, state, key_block=8192, row_block=768):
 def cpu_partial_pages(q_cpu, seq, vi, a, b, scale, state_cpu):
     """Decode path: merge host-resident positions [a, b) into a CPU state. q_cpu [nkv, R, hd] bf16."""
     gi = seq.gidx[vi]
+    if os.environ.get("INKLING_CPU_ATTN", "cpp" if sys.platform.startswith("linux") else "torch") == "cpp":
+        from .cpu_attn import ext
+        pages = torch.tensor(list(seq.host_range_pages(a, b)), dtype=torch.int64).view(-1, 3)
+        part = ext().cpu_attn(q_cpu.float().contiguous(), seq.pool.K, seq.pool.V, gi, pages, scale)
+        return merge(state_cpu, tuple(part))
     st = state_cpu
     for pg, lo, hi in seq.host_range_pages(a, b):
         K = seq.pool.K[pg, gi, :, lo:hi]
