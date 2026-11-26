@@ -1,0 +1,18 @@
+{
+ "cuda:0": {
+  "copy_GBps": 332.7,
+  "bf16_TFLOPS_4096": 48.3,
+  "bf16_TFLOPS_8192": 51.0,
+  "h2d_GBps": 1.45,
+  "d2h_GBps": 1.63
+ },
+ "cuda:1": {
+  "copy_GBps": 328.9,
+  "bf16_TFLOPS_4096": 47.5,
+  "bf16_TFLOPS_8192": 50.2,
+  "h2d_GBps": 13.07,
+  "d2h_GBps": 13.2
+ },
+ "host_copy_GBps": 22.7,
+ "host_read_GBps": 40.2
+}
