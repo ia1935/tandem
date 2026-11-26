@@ -38,3 +38,19 @@ graphs-1: **OOM on cuda:1** during the bench's prefill: 240 MiB of private graph
 mirror (11.13 GiB peak before graphs). Fix (not a separate lever): all graphs share one pool per device.
 Functional check before the bench: greedy text identical to eager, logits within the eager-vs-eager
 nondeterminism (0.1, index_add atomics).
+graphs-2: OOM again (18 MiB in graph pools now, but 448 MiB reserved-unallocated: fragmentation).
+
+### 22:55 expandable_segments (allocator), both arms; graphs vs eager (29aba2d)
+| run | c1 | c2 | c4 | prefill 2K | prefill 16K | peak GiB |
+|---|---:|---:|---:|---:|---:|---|
+| ctl-3 (eager, default alloc) | 6.36 | 10.33 | 15.59 | 407 | 325 | 11.13, 10.81 |
+| graphs-exp | **19.18** | **25.74** | **32.56** | 407 | 325 | 11.13, 10.79 |
+| eager-exp | 6.43 | 10.43 | 15.76 | 408 | 326 | 11.11, 10.78 |
+| graphs-exp-2 (repeat) | 19.18 | 25.74 | 32.47 | 407 | 325 | 11.13, 10.79 |
+Verdict: `expandable_segments:True` alone is neutral (+1%, inside noise) but is what lets graphs fit.
+Graphs **accepted**: c1 3.0x, c2 2.5x, c4 2.1x vs eager; prefill untouched; greedy text identical.
+First sample of c2/c4 includes capture (~10% lower), medians unaffected. c1 now 32% of the 60 tok/s ceiling.
+New best: `bench/configs/graphs-exp.json`.
+
+Next decode gap (arithmetic): experts are 1.84 GB/token through a GEMV measured at 78-103 GB/s (NVFP4)
+-> ~20 ms of the ~52 ms step; 330 GB/s available.
