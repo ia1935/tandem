@@ -7,7 +7,7 @@ import math
 import torch
 import torch.nn.functional as F
 
-from .attention import attend
+from .attention import attend, attend_decode
 from .config import TextConfig
 from .kv import State
 from .weights import Weights
@@ -95,8 +95,9 @@ def dynamic_conv_rows(x, dyn_in, w_proj, static_w, tails, idx, n_heads):
 class Batch:
     """Either one slot with T consecutive tokens (prefill / single decode), or one token for each of B slots."""
 
-    def __init__(self, slots, pos0s, counts):
+    def __init__(self, slots, pos0s, counts, st=None, decode=False, graph=False):
         self.slots, self.pos0s, self.counts = slots, pos0s, counts
+        self.st, self.decode, self.graph = st, decode, graph
         self.single = len(slots) == 1
         self.groups, r = [], 0
         for s, p, n in zip(slots, pos0s, counts):
@@ -104,9 +105,14 @@ class Batch:
             r += n
         self.n = r
         self._dev = {}
+        if decode:   # slot ids on every device, made eagerly (no host copies inside a graph capture)
+            self._idx = {d: torch.tensor(slots, dtype=torch.long).to(d) for d in st.pos_dev}
 
     def on(self, dev):
         """(row positions [N], row slot ids [N]) on dev."""
+        if self.decode:
+            idx = self._idx[dev]
+            return self.st.pos_dev[dev].index_select(0, idx), idx
         if dev not in self._dev:
             pos = torch.cat([torch.arange(p, p + n) for _, p, n in zip(self.slots, self.pos0s, self.counts)])
             sl = torch.tensor([s for s, n in zip(self.slots, self.counts) for _ in range(n)])
@@ -213,8 +219,13 @@ class Model:
             v = self._conv(batch, v, t["attn.v_sconv.weight"], tails["v"])
         k = l2clip(k.view(T, nkv, hd), cfg.qk_clip).to(BF)
         v = rms0(v.view(T, nkv, hd), cfg.eps).to(BF)
-        outs = [attend(cfg, st, s, visit, q[a:b], k[a:b], v[a:b], rel_logits[a:b], sink[a:b], p0)
-                for s, a, b, p0 in batch.groups]
+        if batch.decode:
+            outs = [attend_decode(cfg, st, s, visit, q[i], k[i], v[i], rel_logits[i], sink[i], pos[i],
+                                  None if batch.graph else st.pos[s])[None]
+                    for i, s in enumerate(batch.slots)]
+        else:
+            outs = [attend(cfg, st, s, visit, q[a:b], k[a:b], v[a:b], rel_logits[a:b], sink[a:b], p0)
+                    for s, a, b, p0 in batch.groups]
         o = outs[0] if len(outs) == 1 else torch.cat(outs, 0)                  # [T, nh, hd] bf16
         gate = torch.sigmoid((hq @ t["attn.gate_attn.weight"].t()).float())
         o = (o.reshape(T, nh * hd).float() * gate).to(BF)
@@ -277,19 +288,23 @@ class Model:
     @torch.no_grad()
     def decode(self, st: State, slots, tokens):
         """One token per slot -> capped logits [len(slots), Vu]."""
-        for s in slots:
-            st.reserve(s, st.pos[s] + 1)
-        batch = Batch(list(slots), [st.pos[s] for s in slots], [1] * len(slots))
-        out = self._run(st, batch, torch.as_tensor(tokens, dtype=torch.long), None)
-        for s in slots:
-            st.pos[s] += 1
-        return out
+        from .decode import Decoder
+        if getattr(self, "_decoder", None) is None or self._decoder.st is not st:
+            self._decoder = Decoder(self, st, graphs=getattr(self, "enable_graphs", False))
+        return self._decoder.step(list(slots), tokens)
+
+    def norm_embed(self, x):
+        return rmsnorm(x, self.w.embed_norm, self.cfg.eps)
+
+    def head(self, x, B):
+        h = depth_attn(B, x, self.w.final_query)[:, 0]
+        h = rmsnorm(h, self.w.final_norm, self.cfg.eps).to(BF)
+        return softcap((h @ self.w.unembed.t()).float(), self.cfg.logit_cap)
 
     def _run(self, st, batch, ids, logits_last):
         cfg, w = self.cfg, self.w
         dev0 = w.head_device
-        x = w.embed[ids].to(dev0)
-        x = rmsnorm(x, w.embed_norm, cfg.eps)
+        x = self.norm_embed(w.embed[ids].to(dev0))
         B = []
 
         def to(dev):
@@ -325,7 +340,4 @@ class Model:
         if logits_last is not None:
             x = x[-logits_last:]
             B = [b[-logits_last:] for b in B]
-        h = depth_attn(B, x, w.final_query)[:, 0]
-        h = rmsnorm(h, w.final_norm, cfg.eps).to(BF)
-        logits = (h @ w.unembed.t()).float()
-        return softcap(logits, cfg.logit_cap)
+        return self.head(x, B)

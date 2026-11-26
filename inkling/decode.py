@@ -1,0 +1,148 @@
+"""Decode steps for 1..N slots, run as per-device segments, optionally replayed from CUDA graphs.
+
+The layer split puts visits on two GPUs; a decode step is a list of segments, each on one device:
+  [cuda:1 layers 0-12 pass 1] [cuda:0 13-17] [cuda:1 6-12 pass 2] [cuda:0 13-17] ... [cuda:0 18-23] [cuda:1 head]
+Between segments the carried activations (x, block states, pass bookkeeping) are copied across devices.
+Graphs are captured per slot tuple after one eager step (which warms up cuBLAS/Triton), and only used
+when no slot needs host-RAM attention (graphs cannot contain the CPU part).
+"""
+import torch
+
+BF = torch.bfloat16
+
+
+class Carry:
+    __slots__ = ("x", "B", "pre_x", "pre_B", "prev_x", "prev_bank", "n_pre")
+
+    def __init__(self, x):
+        self.x, self.B = x, []
+        self.pre_x = self.pre_B = self.prev_x = self.prev_bank = None
+        self.n_pre = 0
+
+    def tensors(self):
+        """Flat list of tensors in a fixed order (None skipped)."""
+        out = [self.x] + list(self.B)
+        for t in (self.pre_x, self.prev_x):
+            if t is not None:
+                out.append(t)
+        for lst in (self.pre_B, self.prev_bank):
+            if lst is not None:
+                out.extend(lst)
+        return out
+
+    def map(self, f):
+        c = Carry(f(self.x))
+        c.B = [f(b) for b in self.B]
+        c.pre_x = f(self.pre_x) if self.pre_x is not None else None
+        c.prev_x = f(self.prev_x) if self.prev_x is not None else None
+        c.pre_B = [f(b) for b in self.pre_B] if self.pre_B is not None else None
+        c.prev_bank = [f(b) for b in self.prev_bank] if self.prev_bank is not None else None
+        c.n_pre = self.n_pre
+        return c
+
+
+def plan_segments(cfg, w):
+    segs = []
+    for v in cfg.visits:
+        dev = w.layers[v.layer].device
+        if segs and segs[-1][0] == dev:
+            segs[-1][1].append(v)
+        else:
+            segs.append((dev, [v]))
+    return segs
+
+
+class Decoder:
+    def __init__(self, model, st, graphs=False):
+        self.m, self.st, self.cfg, self.w = model, st, model.cfg, model.w
+        self.segs = plan_segments(self.cfg, self.w)
+        self.graphs_on = graphs
+        self.graphs = {}
+        self.seen = set()
+
+    # ---- one segment ---------------------------------------------------------------------------------------
+    def _run_seg(self, batch, c, i):
+        cfg, w, m = self.cfg, self.w, self.m
+        dev, visits = self.segs[i]
+        if i == 0:
+            c.x = m.norm_embed(c.x)
+        from .model import depth_attn
+        for v in visits:
+            if v.layer == cfg.core_start:
+                if v.pass_idx == 0:
+                    c.pre_x, c.pre_B, c.n_pre = c.x, list(c.B), len(c.B)
+                else:
+                    c.prev_x, c.prev_bank = c.x, c.B[c.n_pre + 1:]
+                    c.x, c.B = c.pre_x, list(c.pre_B)
+            messages = None
+            if v.pass_idx > 0:
+                messages = depth_attn(c.prev_bank, c.prev_x, w.msg_q_by_dev[dev][v.layer - cfg.core_start])
+            nx = m.visit(self.st, batch, v, c.x, c.B, messages)
+            if getattr(m, "trace", None) is not None:
+                m.trace.append(nx)
+            if v.is_boundary:
+                c.B = c.B + [c.x]
+            c.x = nx
+        return c
+
+    def _head(self, c):
+        return self.m.head(c.x, c.B)
+
+    # ---- eager ------------------------------------------------------------------------------------------------
+    def _eager(self, batch, x0):
+        c = Carry(x0)
+        for i, (dev, _) in enumerate(self.segs):
+            c = c.map(lambda t: t.to(dev))
+            c = self._run_seg(batch, c, i)
+        c = c.map(lambda t: t.to(self.w.head_device))
+        return self._head(c)
+
+    # ---- graphs -----------------------------------------------------------------------------------------------
+    def _capture(self, slots, x0):
+        from .model import Batch
+        batch = Batch(list(slots), [0] * len(slots), [1] * len(slots), st=self.st, decode=True, graph=True)
+        parts = []
+        c = Carry(x0)
+        for i, (dev, _) in enumerate(self.segs + [(self.w.head_device, None)]):
+            cin = c.map(lambda t: torch.empty_like(t, device=dev))
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.device(dev):
+                with torch.cuda.graph(g):
+                    out = self._run_seg(batch, cin.map(lambda t: t), i) if i < len(self.segs) else self._head(cin)
+            parts.append((dev, cin, g, out))
+            c = out if i < len(self.segs) else None
+        return parts
+
+    def _replay(self, parts, x0):
+        src = Carry(x0)
+        for dev, cin, g, out in parts:
+            with torch.cuda.device(dev):
+                for a, b in zip(cin.tensors(), src.tensors()):
+                    a.copy_(b, non_blocking=True)
+                g.replay()
+            src = out
+        return src  # logits from the head graph
+
+    # ---- public -----------------------------------------------------------------------------------------------
+    @torch.no_grad()
+    def step(self, slots, tokens):
+        from .model import Batch
+        st, cfg = self.st, self.cfg
+        for s in slots:
+            st.reserve(s, st.pos[s] + 1)
+        st.set_decode_positions(slots)
+        x0 = self.w.embed[torch.as_tensor(tokens, dtype=torch.long)].to(self.w.head_device)
+        key = tuple(slots)
+        host = any(st.pos[s] - cfg.window + 1 > st.gpu_ctx for s in slots)
+        if self.graphs_on and not host and key in self.seen:
+            if key not in self.graphs:
+                self.graphs[key] = self._capture(key, x0)
+            logits = self._replay(self.graphs[key], x0)
+        else:
+            batch = Batch(list(slots), [st.pos[s] for s in slots], [1] * len(slots), st=st, decode=True)
+            logits = self._eager(batch, x0)
+            self.seen.add(key)
+        st.flush_stage(slots)
+        for s in slots:
+            st.pos[s] += 1
+        return logits

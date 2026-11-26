@@ -95,8 +95,12 @@ class State:
         self.pos = [0] * n_slots
         self.pages = [[] for _ in range(n_slots)]
         self.busy = [False] * n_slots
-        self.tails, self.ring, self.mirror, self.gidx = {}, {}, {}, {}
+        self.tails, self.ring, self.mirror, self.gidx, self.stage = {}, {}, {}, {}, {}
         S, H, nkv, hd, W = n_slots, cfg.hidden, cfg.n_kv, cfg.head_dim, cfg.window
+        devs = sorted({weights.layers[v.layer].device for v in cfg.visits} | {weights.head_device}, key=str)
+        self.pos_dev = {d: torch.zeros(S, dtype=torch.long, device=d) for d in devs}   # decode positions
+        self.ring_j = {d: torch.arange(W, device=d) for d in devs}
+        self.mirror_j = {d: torch.arange(max(gpu_ctx, 1), device=d) for d in devs}
         for v in cfg.visits:
             dev = weights.layers[v.layer].device
             self.tails[v.index] = {n: torch.zeros(S, c, 3, dtype=F32, device=dev)
@@ -105,9 +109,11 @@ class State:
                                   torch.zeros(S, nkv, W, hd, dtype=BF, device=dev))
             if v.is_global:
                 self.gidx[v.index] = len(self.gidx)
-                if gpu_ctx > 0:
-                    self.mirror[v.index] = (torch.zeros(S, nkv, gpu_ctx, hd, dtype=BF, device=dev),
-                                            torch.zeros(S, nkv, gpu_ctx, hd, dtype=BF, device=dev))
+                if gpu_ctx > 0:   # one spare row: decode writes past the mirror land there and are never read
+                    self.mirror[v.index] = (torch.zeros(S, nkv, gpu_ctx + 1, hd, dtype=BF, device=dev),
+                                            torch.zeros(S, nkv, gpu_ctx + 1, hd, dtype=BF, device=dev))
+                self.stage[v.index] = (torch.zeros(S, nkv, hd, dtype=BF, device=dev),
+                                       torch.zeros(S, nkv, hd, dtype=BF, device=dev))
 
     # ---- slot lifecycle --------------------------------------------------------------------------------------
     def acquire(self) -> int:
@@ -163,6 +169,41 @@ class State:
         Kr, Vr = self.ring[vi]
         idx = torch.arange(a, b, device=Kr.device) % self.cfg.window
         return Kr[s][:, idx], Vr[s][:, idx]
+
+    def set_decode_positions(self, slots):
+        """Copy the slots' current positions to every device (before a decode step)."""
+        cpu = torch.tensor(self.pos, dtype=torch.long)
+        for t in self.pos_dev.values():
+            t.copy_(cpu, non_blocking=False)
+
+    def flush_stage(self, slots):
+        """After a decode step: move each slot's staged global K/V (one position) into the host pool."""
+        by_dev = {}
+        for vi, (k, v) in self.stage.items():
+            by_dev.setdefault(k.device, []).append((vi, k, v))
+        for dev, items in by_dev.items():
+            K = torch.stack([k for _, k, _ in items])          # [n_vis_dev, S, nkv, hd]
+            V = torch.stack([v for _, _, v in items])
+            if self.pool.int8:
+                out = []
+                for x in (K, V):
+                    xf = x.float()
+                    sc = xf.abs().amax(-1).clamp(min=1e-8) / 127.0
+                    out += [torch.round(xf / sc[..., None]).clamp(-127, 127).to(torch.int8).cpu(), sc.cpu()]
+                Kq, Ks, Vq, Vs = out
+            else:
+                Kq, Vq = K.cpu(), V.cpu()
+            P = self.pool.page
+            for s in slots:
+                p = self.pos[s]
+                pg, off = self.pages[s][p // P], p % P
+                for i, (vi, _, _) in enumerate(items):
+                    gi = self.gidx[vi]
+                    self.pool.K[pg, gi, :, off] = Kq[i, s]
+                    self.pool.V[pg, gi, :, off] = Vq[i, s]
+                    if self.pool.int8:
+                        self.pool.Ks[pg, gi, :, off] = Ks[i, s]
+                        self.pool.Vs[pg, gi, :, off] = Vs[i, s]
 
     def host_range_pages(self, s, a, b):
         P = self.pool.page

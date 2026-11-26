@@ -152,3 +152,70 @@ def attend(cfg, st, s, visit, q, k, v, rel, sink, pos0):
         st.write_global(s, vi, pos0, kt, vt)
     st.write_ring(s, vi, pos0, kt, vt)
     return ungroup_rows(out, T, nkv, rep)
+
+
+def _partial_logits(logits, V):
+    """logits [nkv, rep, S] fp32 (with -inf masks), V [nkv, S, hd] -> partial (m, l, acc)."""
+    m = logits.amax(-1)
+    m_safe = torch.where(torch.isfinite(m), m, torch.zeros_like(m))
+    p = torch.exp(logits - m_safe[..., None])
+    return m, p.sum(-1), torch.matmul(p.to(V.dtype), V).float()
+
+
+def attend_decode(cfg, st, s, visit, q, k, v, rel, sink, p, p_int=None):
+    """One decode token of slot s with fixed shapes and no host syncs (CUDA-graph safe when p_int is None).
+
+    q [nh,hd], k/v [nkv,hd], rel [nh,ext], sink [nh] (bf16); p: 0-dim long device tensor = position.
+    Near segment = the slot's ring (current token written first; ring slot j holds position p-((p-j) mod W)).
+    Far segment (global) = mirror positions <= p-W (masked over the whole mirror), then host pages when
+    p_int is given and the far segment extends past the mirror. Global K/V go to the stage buffer; the
+    host pool is updated by State.flush_stage after the step.
+    """
+    nh, hd = q.shape
+    nkv = cfg.n_kv
+    rep = nh // nkv
+    W = cfg.window
+    vi = visit.index
+    dev = q.device
+    scale = hd ** -0.5
+    qg = q.view(nkv, rep, hd)
+    sinkg = sink.view(nkv, rep).float()
+    state = (sinkg, torch.ones_like(sinkg), torch.zeros(nkv, rep, hd, dtype=F32, device=dev))
+
+    Kr, Vr = st.ring[vi]
+    Kr, Vr = Kr[s], Vr[s]                                     # [nkv, W, hd] views
+    slot = torch.remainder(p, W).view(1)
+    Kr.index_copy_(1, slot, k.view(nkv, 1, hd))
+    Vr.index_copy_(1, slot, v.view(nkv, 1, hd))
+    j = st.ring_j[dev]
+    pj = p - torch.remainder(p - j, W)                        # position held by ring slot j
+    d = p - pj                                                # 0..W-1
+    ext = rel.shape[-1]
+    relg = rel.view(nkv, rep, ext).float()
+    bias = relg.gather(-1, d.clamp(max=ext - 1).view(1, 1, W).expand(nkv, rep, W))
+    bias = torch.where((d < ext).view(1, 1, W), bias, torch.zeros_like(bias))
+    logits = torch.matmul(qg, Kr.transpose(1, 2)).float() * scale + bias
+    logits = logits.masked_fill((pj < 0).view(1, 1, W), NEG)
+    state = merge(state, _partial_logits(logits, Vr))
+
+    if visit.is_global:
+        ks, vs = st.stage[vi]
+        ks[s].copy_(k)
+        vs[s].copy_(v)
+        cap = st.gpu_ctx
+        if vi in st.mirror:
+            Kg, Vg = st.mirror[vi]
+            widx = torch.clamp(p, max=cap).view(1)
+            Kg[s].index_copy_(1, widx, k.view(nkv, 1, hd))
+            Vg[s].index_copy_(1, widx, v.view(nkv, 1, hd))
+            Km, Vm = Kg[s][:, :cap], Vg[s][:, :cap]
+            far = st.mirror_j[dev] <= p - W
+            lg = torch.matmul(qg, Km.transpose(1, 2)).float() * scale
+            lg = lg.masked_fill(~far.view(1, 1, cap), NEG)
+            state = merge(state, _partial_logits(lg, Vm))
+        if p_int is not None and p_int - W + 1 > cap:          # far segment continues in host RAM
+            cs = tuple(x.cpu() for x in state)
+            cs = cpu_partial_pages(qg.cpu(), st, s, vi, cap, p_int - W + 1, scale, cs)
+            state = tuple(x.to(dev) for x in cs)
+    m, l, acc = state
+    return (acc / l[..., None]).to(BF).view(nh, hd)
