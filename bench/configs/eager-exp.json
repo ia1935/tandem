@@ -1,0 +1,1 @@
+{"gpu_ctx": 16384, "chunk": 2048, "kv": "int8", "slots": 4, "pool_tokens": 262144, "metrics": ["c1", "c2", "c4", "prefill2k", "prefill16k"], "graphs": false, "env": {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}}
