@@ -42,6 +42,32 @@ Only the 4 global layers grow with context, so they are the only thing moved to 
 4. 4-slot scheduler + shared pool accounting (2M budget); OpenAI server; llama-swap entry.
 5. Optional: DSpark speculative decoding (mtp.safetensors), vision tower.
 
+## Status (2026-11-26)
+Done and verified:
+- Engine v0 in PyTorch (`inkling/`): full forward (48 visits, loop passes, messages, block residuals,
+  dynamic/static convs, relative-bias sink attention), chunked prefill + single-token decode.
+- Parity: every visit within transformers' own bf16 noise floor on a tiny random model, across chunked
+  prefill, decode, GPU-mirror and host-page tiers (`tests/test_vs_hf.py`); deliberate bugs fail it.
+- Experts kept in stored NVFP4/MXFP8; Triton GEMV/dequant bit-identical to transformers' dequant.
+- Global KV: host pinned page pool (bf16, 4096-token pages) + per-sequence GPU mirror; decode attention
+  over host pages in C++/OpenMP (22 GB/s), prefill streams host pages to the GPU.
+- Weights: 8.5 GiB on cuda:1 (layers 0-12 + head), 8.3 GiB on cuda:0 (13-23); embedding in host RAM.
+
+Measured (single stream, greedy):
+| case | prefill | decode |
+|---|---|---|
+| 23-token prompt | - | 6.2 tok/s |
+| 16K, 8K on GPU / 8K host | 318 tok/s | 2.8 tok/s (torch CPU attn) |
+| 57.6K, 4K GPU / 53K host, passkey at 50% retrieved | 262 tok/s | 3.5 tok/s |
+
+Decode is CPU-launch bound (profile: ~55 ms GPU work per token, the rest Python/launch overhead).
+
+Next:
+1. int8 host KV (2M pool needs it: bf16 = 64 GB, int8 ~34 GB).
+2. CUDA graphs for decode (per-device segments; host attention between them).
+3. 4-slot scheduler with batched decode + OpenAI server + llama-swap entry.
+4. Prefill at long context: bigger chunks to amortize host-page streaming; Triton flash kernel.
+
 ## Risks
 - Speed at long context is set by DDR4 bandwidth; no way around it on this box.
 - GPU0 chipset link: keep it off the KV streaming path.
