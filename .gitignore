@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.safetensors
+*.gguf
+ckpt/
+runs/
+*.log
+.env
+.venv/
+build/
+*.so
