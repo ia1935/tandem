@@ -3,6 +3,7 @@
 Follows transformers' modeling_inkling2_loop.py (the upstream reference) visit by visit.
 """
 import math
+import os
 
 import torch
 import torch.nn.functional as F
@@ -157,6 +158,8 @@ class Model:
             o = moe_gemv(lw.w2, act.contiguous(), pairs, e_idx).to(BF)               # [P, H]
             out.index_add_(0, tok.long(), o.float() * wts.flatten()[:, None])
             return out.to(BF)
+        if u.is_cuda and os.environ.get("INKLING_MOE_PREFILL", "grouped") == "grouped":
+            return self._moe_grouped(lw, u, idx, wts)
         flat = idx.flatten()
         order = torch.argsort(flat)
         counts = torch.bincount(flat, minlength=cfg.n_experts).tolist()
@@ -180,6 +183,24 @@ class Model:
                 act = (softcap(g, cfg.gate_cap) * torch.sigmoid(g) * softcap(up, cfg.up_cap)).to(BF)
                 o = act @ W2[j].t()
                 out.index_add_(0, tk, o.float() * w_sorted[a:b, None])
+        return out.to(BF)
+
+    def _moe_grouped(self, lw, u, idx, wts, BM=64):
+        """Prefill MoE: two grouped GEMMs over pairs sorted by expert, weights decoded in-kernel."""
+        from .moe_prefill import grouped_gemm, plan
+        cfg = self.cfg
+        k = cfg.top_k
+        pair_of_row, tile_e, R = plan(idx, cfg.n_experts, BM)
+        valid = pair_of_row >= 0
+        tok_of_row = torch.where(valid, pair_of_row // k, -1)
+        gu = grouped_gemm(lw.w13, u.contiguous(), tok_of_row, tile_e, BM)            # [R, 2F] bf16
+        g, up = gu[:, 0::2].float(), gu[:, 1::2].float()
+        act = (softcap(g, cfg.gate_cap) * torch.sigmoid(g) * softcap(up, cfg.up_cap)).to(BF)
+        rows = torch.where(valid, torch.arange(R, device=u.device), -1)
+        o = grouped_gemm(lw.w2, act.contiguous(), rows, tile_e, BM)                    # [R, H] bf16
+        pv = pair_of_row[valid]
+        out = torch.zeros(u.shape[0], cfg.hidden, dtype=F32, device=u.device)
+        out.index_add_(0, pv // k, o[valid].float() * wts.flatten()[pv][:, None])
         return out.to(BF)
 
     def _conv(self, batch, x, w, tails):
