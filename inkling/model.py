@@ -1,4 +1,4 @@
-"""Inkling 2 Mini forward over one sequence: prefill chunks or single-token decode.
+"""Inkling 2 Mini forward: one slot's prefill chunk, or one decode token for each of several slots.
 
 Follows transformers' modeling_inkling2_loop.py (the upstream reference) visit by visit.
 """
@@ -9,7 +9,7 @@ import torch.nn.functional as F
 
 from .attention import attend
 from .config import TextConfig
-from .kv import SeqState
+from .kv import State
 from .weights import Weights
 
 BF = torch.bfloat16
@@ -68,6 +68,50 @@ def dynamic_conv(x, dyn_in, w_proj, static_w, tail, n_heads):
     out = (win * weights).sum(-1).reshape(T, C)
     tail.copy_(ctx[:, -3:])
     return ((out + xf) / math.sqrt(2 * K + 1)).to(BF)
+
+
+def static_conv_rows(x, w, tails, idx):
+    """One token per row, each row its own slot: x [B,C] bf16, tails [S,C,3] (rows idx updated)."""
+    xf = x.float()
+    ctx = torch.cat([tails[idx], xf[:, :, None]], dim=2)                     # [B, C, 4]
+    out = (ctx * w[None]).sum(-1)
+    tails[idx] = ctx[:, :, 1:]
+    return ((out + xf) / math.sqrt(5)).to(BF)
+
+
+def dynamic_conv_rows(x, dyn_in, w_proj, static_w, tails, idx, n_heads):
+    B, C = x.shape
+    K = static_w.shape[0]
+    dw = (dyn_in @ w_proj.t()).float().view(B, n_heads, 1, K)
+    weights = static_w.t().reshape(n_heads, C // n_heads, K) + dw
+    xf = x.float()
+    ctx = torch.cat([tails[idx], xf[:, :, None]], dim=2)                     # [B, C, 4], last = current
+    win = ctx.flip(-1).view(B, n_heads, C // n_heads, K)                     # lag-indexed
+    out = (win * weights).sum(-1).reshape(B, C)
+    tails[idx] = ctx[:, :, 1:]
+    return ((out + xf) / math.sqrt(2 * K + 1)).to(BF)
+
+
+class Batch:
+    """Either one slot with T consecutive tokens (prefill / single decode), or one token for each of B slots."""
+
+    def __init__(self, slots, pos0s, counts):
+        self.slots, self.pos0s, self.counts = slots, pos0s, counts
+        self.single = len(slots) == 1
+        self.groups, r = [], 0
+        for s, p, n in zip(slots, pos0s, counts):
+            self.groups.append((s, r, r + n, p))
+            r += n
+        self.n = r
+        self._dev = {}
+
+    def on(self, dev):
+        """(row positions [N], row slot ids [N]) on dev."""
+        if dev not in self._dev:
+            pos = torch.cat([torch.arange(p, p + n) for _, p, n in zip(self.slots, self.pos0s, self.counts)])
+            sl = torch.tensor([s for s, n in zip(self.slots, self.counts) for _ in range(n)])
+            self._dev[dev] = (pos.to(dev), sl.to(dev))
+        return self._dev[dev]
 
 
 def message_gate(t, pre, h, m):
@@ -132,11 +176,16 @@ class Model:
                 out.index_add_(0, tk, o.float() * w_sorted[a:b, None])
         return out.to(BF)
 
-    def attention(self, seq, visit, hq, hk, hv, pos0):
+    def _conv(self, batch, x, w, tails):
+        if batch.single:
+            return static_conv(x, w, tails[batch.slots[0]])
+        return static_conv_rows(x, w, tails, batch.on(x.device)[1])
+
+    def attention(self, st, batch, visit, hq, hk, hv):
         cfg, t = self.cfg, self.w.layers[visit.layer].t
         T = hq.shape[0]
         nh, nkv, hd = cfg.n_heads, cfg.n_kv, cfg.head_dim
-        pos = torch.arange(pos0, pos0 + T, device=hq.device)
+        pos, rows = batch.on(hq.device)
         q = (hq @ t["attn.wq_du.weight"].t()).view(T, nh, hd)
         q = l2clip(q.float() * t["attn.q_l2_clip.scale"].float(), cfg.qk_clip).to(BF)
         rel = (hq @ t["attn.wr_du.weight"].t()).view(T, nh, cfg.d_rel)
@@ -149,21 +198,29 @@ class Model:
         sink = hq @ t["attn.attn_sink_proj.weight"].t()                        # [T, nh]
         k = hk @ t["attn.wk_dv.weight"].t()
         v = hv @ t["attn.wv_dv.weight"].t()
-        tails = seq.tails[visit.index]
+        tails = st.tails[visit.index]
         if visit.is_global:
-            k = dynamic_conv(k, hk, t["attn.k_sconv.weight_proj"], t["attn.k_sconv.static_w"], tails["k"], nkv)
-            v = dynamic_conv(v, hv, t["attn.v_sconv.weight_proj"], t["attn.v_sconv.static_w"], tails["v"], nkv)
+            kp, vp = "attn.k_sconv.", "attn.v_sconv."
+            if batch.single:
+                s0 = batch.slots[0]
+                k = dynamic_conv(k, hk, t[kp + "weight_proj"], t[kp + "static_w"], tails["k"][s0], nkv)
+                v = dynamic_conv(v, hv, t[vp + "weight_proj"], t[vp + "static_w"], tails["v"][s0], nkv)
+            else:
+                k = dynamic_conv_rows(k, hk, t[kp + "weight_proj"], t[kp + "static_w"], tails["k"], rows, nkv)
+                v = dynamic_conv_rows(v, hv, t[vp + "weight_proj"], t[vp + "static_w"], tails["v"], rows, nkv)
         else:
-            k = static_conv(k, t["attn.k_sconv.weight"], tails["k"])
-            v = static_conv(v, t["attn.v_sconv.weight"], tails["v"])
+            k = self._conv(batch, k, t["attn.k_sconv.weight"], tails["k"])
+            v = self._conv(batch, v, t["attn.v_sconv.weight"], tails["v"])
         k = l2clip(k.view(T, nkv, hd), cfg.qk_clip).to(BF)
         v = rms0(v.view(T, nkv, hd), cfg.eps).to(BF)
-        o = attend(cfg, seq, visit, q, k, v, rel_logits, sink, pos0)           # [T, nh, hd] bf16
+        outs = [attend(cfg, st, s, visit, q[a:b], k[a:b], v[a:b], rel_logits[a:b], sink[a:b], p0)
+                for s, a, b, p0 in batch.groups]
+        o = outs[0] if len(outs) == 1 else torch.cat(outs, 0)                  # [T, nh, hd] bf16
         gate = torch.sigmoid((hq @ t["attn.gate_attn.weight"].t()).float())
         o = (o.reshape(T, nh * hd).float() * gate).to(BF)
         return o @ t["attn.wo_ud.weight"].t()
 
-    def visit(self, seq, v, x, B, messages, pos0):
+    def visit(self, st, batch, v, x, B, messages):
         cfg, t = self.cfg, self.w.layers[v.layer].t
         L = v.layer
         resid = x
@@ -191,8 +248,8 @@ class Model:
                 hq = rmsnorm(message_gate(t, "controllers.attn.", a, messages[:, 0]), nw, cfg.eps).to(BF)
                 hk = rmsnorm(message_gate(t, "controllers.k.", a, messages[:, 1]), nw, cfg.eps).to(BF)
                 hv = rmsnorm(message_gate(t, "controllers.v.", a, messages[:, 2]), nw, cfg.eps).to(BF)
-        y = self.attention(seq, v, hq, hk, hv, pos0)
-        y = static_conv(y, t["attn_sconv.weight"], seq.tails[v.index]["pa"]).float()
+        y = self.attention(st, batch, v, hq, hk, hv)
+        y = self._conv(batch, y, t["attn_sconv.weight"], st.tails[v.index]["pa"]).float()
         if v.is_boundary:
             Bl = B + [resid]
             r = y
@@ -204,17 +261,32 @@ class Model:
             u = message_gate(t, "controllers.mlp.", u, messages[:, 3])
         u = rmsnorm(u, t["mlp_norm.weight"], cfg.eps).to(BF)
         z = self.moe(L, u)
-        z = static_conv(z, t["mlp_sconv.weight"], seq.tails[v.index]["pm"])
+        z = self._conv(batch, z, t["mlp_sconv.weight"], st.tails[v.index]["pm"])
         return (r + z.float()).to(BF)
 
     # ---- full forward ----------------------------------------------------------------------------
     @torch.no_grad()
-    def forward(self, seq: SeqState, ids: torch.Tensor, logits_last: int = 1):
-        """Run tokens `ids` (1-D cpu long) at positions seq.pos.. ; returns capped fp32 logits [n, Vu]."""
-        cfg, w = self.cfg, self.w
+    def prefill(self, st: State, s: int, ids: torch.Tensor, logits_last: int = 1):
+        """Tokens `ids` (1-D cpu long) for slot s at its current position -> capped logits [logits_last, Vu]."""
         T = ids.shape[0]
-        pos0 = seq.pos
-        seq.reserve(pos0 + T)
+        st.reserve(s, st.pos[s] + T)
+        out = self._run(st, Batch([s], [st.pos[s]], [T]), ids, logits_last)
+        st.pos[s] += T
+        return out
+
+    @torch.no_grad()
+    def decode(self, st: State, slots, tokens):
+        """One token per slot -> capped logits [len(slots), Vu]."""
+        for s in slots:
+            st.reserve(s, st.pos[s] + 1)
+        batch = Batch(list(slots), [st.pos[s] for s in slots], [1] * len(slots))
+        out = self._run(st, batch, torch.as_tensor(tokens, dtype=torch.long), None)
+        for s in slots:
+            st.pos[s] += 1
+        return out
+
+    def _run(self, st, batch, ids, logits_last):
+        cfg, w = self.cfg, self.w
         dev0 = w.head_device
         x = w.embed[ids].to(dev0)
         x = rmsnorm(x, w.embed_norm, cfg.eps)
@@ -226,13 +298,10 @@ class Model:
                 x = x.to(dev)
                 B = [b.to(dev) for b in B]
 
-        visits = cfg.visits
-        i = 0
         pre_x = pre_B = None
         prev_x = prev_bank = None
         n_pre_blocks = 0
-        while i < len(visits):
-            v = visits[i]
+        for v in cfg.visits:
             dev = w.layers[v.layer].device
             if v.layer == cfg.core_start:
                 if v.pass_idx == 0:
@@ -244,21 +313,19 @@ class Model:
             to(dev)
             messages = None
             if v.pass_idx > 0:
-                ci = v.layer - cfg.core_start
-                q = w.msg_q_by_dev[dev][ci]                   # [4, H]
+                q = w.msg_q_by_dev[dev][v.layer - cfg.core_start]           # [4, H]
                 messages = depth_attn([b.to(dev) for b in prev_bank], prev_x.to(dev), q)
-            nx = self.visit(seq, v, x, B, messages, pos0)
+            nx = self.visit(st, batch, v, x, B, messages)
             if getattr(self, "trace", None) is not None:
                 self.trace.append(nx)
             if v.is_boundary:
                 B = B + [x]
             x = nx
-            i += 1
         to(dev0)
-        xs = x[-logits_last:]
-        Bs = [b[-logits_last:] for b in B]
-        h = depth_attn(Bs, xs, w.final_query)[:, 0]
+        if logits_last is not None:
+            x = x[-logits_last:]
+            B = [b[-logits_last:] for b in B]
+        h = depth_attn(B, x, w.final_query)[:, 0]
         h = rmsnorm(h, w.final_norm, cfg.eps).to(BF)
         logits = (h @ w.unembed.t()).float()
-        seq.pos += T
         return softcap(logits, cfg.logit_cap)

@@ -1,5 +1,5 @@
 // Decode attention over the host-RAM KV pool (bf16 K/V), AVX2 via -march=native auto-vectorization + OpenMP.
-// Pool layout: [n_pages, n_visits, n_kv, page, head_dim] bf16. Returns the partial (m, l, acc) for
+// Pool layout: [n_pages, n_visits, n_kv, page, head_dim] bf16, or int8 with fp32 scales [.., page]. Returns the partial (m, l, acc) for
 // q [n_kv, R, head_dim] fp32 over the listed (page, lo, hi) ranges, to be merged with the GPU-side partials.
 #include <torch/extension.h>
 #include <omp.h>
@@ -21,10 +21,23 @@ struct Seg {
     int lo, hi;
 };
 
-std::vector<torch::Tensor> cpu_attn(torch::Tensor q, torch::Tensor K, torch::Tensor V, int64_t gi,
-                                    torch::Tensor pages, double scale) {
-    TORCH_CHECK(q.dtype() == torch::kFloat32 && q.is_contiguous());
-    TORCH_CHECK(K.dtype() == torch::kBFloat16 && K.is_contiguous() && V.is_contiguous());
+template <typename T>
+static inline void load_row(const T* p, const float* s, size_t idx, int hd, float* f);
+template <>
+inline void load_row<uint16_t>(const uint16_t* p, const float*, size_t idx, int hd, float* f) {
+    const uint16_t* r = p + idx * hd;
+    for (int d = 0; d < hd; d++) f[d] = bf2f(r[d]);
+}
+template <>
+inline void load_row<int8_t>(const int8_t* p, const float* s, size_t idx, int hd, float* f) {
+    const int8_t* r = p + idx * hd;
+    const float sc = s[idx];
+    for (int d = 0; d < hd; d++) f[d] = static_cast<float>(r[d]) * sc;
+}
+
+template <typename KT>
+std::vector<torch::Tensor> attn_impl(torch::Tensor q, torch::Tensor K, torch::Tensor V, torch::Tensor Ks,
+                                     torch::Tensor Vs, int64_t gi, torch::Tensor pages, double scale) {
     const int nkv = q.size(0), R = q.size(1), hd = q.size(2);
     const int64_t nvis = K.size(1), P = K.size(3);
     TORCH_CHECK(K.size(2) == nkv && K.size(4) == hd);
@@ -38,8 +51,10 @@ std::vector<torch::Tensor> cpu_attn(torch::Tensor q, torch::Tensor K, torch::Ten
     const int ntask = nkv * nseg;
     const float NEG = -std::numeric_limits<float>::infinity();
     std::vector<float> M((size_t)ntask * R, NEG), L((size_t)ntask * R, 0.f), A((size_t)ntask * R * hd, 0.f);
-    const uint16_t* Kp = reinterpret_cast<const uint16_t*>(K.data_ptr());
-    const uint16_t* Vp = reinterpret_cast<const uint16_t*>(V.data_ptr());
+    const KT* Kp = reinterpret_cast<const KT*>(K.data_ptr());
+    const KT* Vp = reinterpret_cast<const KT*>(V.data_ptr());
+    const float* Ksp = Ks.numel() ? Ks.data_ptr<float>() : nullptr;
+    const float* Vsp = Vs.numel() ? Vs.data_ptr<float>() : nullptr;
     const float* qp = q.data_ptr<float>();
     const float sc = static_cast<float>(scale);
 
@@ -47,9 +62,7 @@ std::vector<torch::Tensor> cpu_attn(torch::Tensor q, torch::Tensor K, torch::Ten
     for (int t = 0; t < ntask; t++) {
         const int h = t / nseg;
         const Seg sg = segs[t % nseg];
-        const size_t base = (((size_t)sg.pg * nvis + gi) * nkv + h) * (size_t)P * hd;
-        const uint16_t* kb = Kp + base;
-        const uint16_t* vb = Vp + base;
+        const size_t row0 = (((size_t)sg.pg * nvis + gi) * nkv + h) * (size_t)P;  // row index of token 0
         const float* qh = qp + (size_t)h * R * hd;
         float* m = &M[(size_t)t * R];
         float* l = &L[(size_t)t * R];
@@ -59,8 +72,7 @@ std::vector<torch::Tensor> cpu_attn(torch::Tensor q, torch::Tensor K, torch::Ten
         for (int s0 = sg.lo; s0 < sg.hi; s0 += B) {
             const int n = std::min(B, sg.hi - s0);
             for (int j = 0; j < n; j++) {
-                const uint16_t* kr = kb + (size_t)(s0 + j) * hd;
-                for (int d = 0; d < hd; d++) f[d] = bf2f(kr[d]);
+                load_row<KT>(Kp, Ksp, row0 + s0 + j, hd, f.data());
                 for (int r = 0; r < R; r++) {
                     const float* qr = qh + (size_t)r * hd;
                     float dot = 0.f;
@@ -80,8 +92,7 @@ std::vector<torch::Tensor> cpu_attn(torch::Tensor q, torch::Tensor K, torch::Ten
                 for (int j = 0; j < n; j++) logit[(size_t)r * B + j] = std::exp(logit[(size_t)r * B + j] - nm);
             }
             for (int j = 0; j < n; j++) {
-                const uint16_t* vr = vb + (size_t)(s0 + j) * hd;
-                for (int d = 0; d < hd; d++) f[d] = bf2f(vr[d]);
+                load_row<KT>(Vp, Vsp, row0 + s0 + j, hd, f.data());
                 for (int r = 0; r < R; r++) {
                     const float p = logit[(size_t)r * B + j];
                     l[r] += p;
@@ -114,6 +125,18 @@ std::vector<torch::Tensor> cpu_attn(torch::Tensor q, torch::Tensor K, torch::Ten
             }
         }
     return {om, ol, oa};
+}
+
+std::vector<torch::Tensor> cpu_attn(torch::Tensor q, torch::Tensor K, torch::Tensor V, torch::Tensor Ks,
+                                    torch::Tensor Vs, int64_t gi, torch::Tensor pages, double scale) {
+    TORCH_CHECK(q.dtype() == torch::kFloat32 && q.is_contiguous());
+    TORCH_CHECK(K.is_contiguous() && V.is_contiguous());
+    if (K.dtype() == torch::kInt8) {
+        TORCH_CHECK(Ks.dtype() == torch::kFloat32 && Ks.is_contiguous() && Vs.is_contiguous());
+        return attn_impl<int8_t>(q, K, V, Ks, Vs, gi, pages, scale);
+    }
+    TORCH_CHECK(K.dtype() == torch::kBFloat16);
+    return attn_impl<uint16_t>(q, K, V, Ks, Vs, gi, pages, scale);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("cpu_attn", &cpu_attn, "host-pool decode attention"); }

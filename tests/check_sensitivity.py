@@ -5,7 +5,7 @@ import torch
 orig_conv, orig_near = M.static_conv, A.near_bias
 # mutation 1: messages ignored in pass 2/3
 o = M.Model.visit
-def nomsg(self, seq, v, x, B, messages, pos0): return o(self, seq, v, x, B, None, pos0)
+def nomsg(self, st, batch, v, x, B, messages): return o(self, st, batch, v, x, B, None)
 M.Model.visit = nomsg; print("no-messages:", t.run(T=24, chunk=5, prefill=10)); M.Model.visit = o
 # mutation 2: relative bias off-by-one
 def nb(rel_g, q_pos, k_pos, window, g): return orig_near(rel_g, q_pos + 1, k_pos + 1, window, g) if False else orig_near(rel_g, q_pos, k_pos - 1, window, g)

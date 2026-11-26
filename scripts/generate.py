@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import torch  # noqa: E402
 
 from inkling.config import load_config  # noqa: E402
-from inkling.kv import HostKVPool, SeqState  # noqa: E402
+from inkling.kv import HostKVPool, State  # noqa: E402
 from inkling.model import Model  # noqa: E402
 from inkling.tokenizer import Chat  # noqa: E402
 from inkling.weights import load_weights  # noqa: E402
@@ -41,7 +41,9 @@ def main():
     ap.add_argument("--max-new", type=int, default=64)
     ap.add_argument("--chunk", type=int, default=2048)
     ap.add_argument("--pool-tokens", type=int, default=262144)
-    ap.add_argument("--gpu-ctx", type=int, default=32768)
+    ap.add_argument("--gpu-ctx", type=int, default=16384)
+    ap.add_argument("--kv", default="int8", choices=["int8", "bf16"])
+    ap.add_argument("--slots", type=int, default=1)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--devs", default="1,0", help="CUDA ids: first holds layers < split + head")
@@ -54,9 +56,10 @@ def main():
     cfg = load_config(a.ckpt)
     chat = Chat(a.ckpt)
     w = load_weights(a.ckpt, cfg, devs, a.split)
-    pool = HostKVPool(sum(v.is_global for v in cfg.visits), a.pool_tokens)
+    pool = HostKVPool(sum(v.is_global for v in cfg.visits), a.pool_tokens, dtype=a.kv)
     model = Model(cfg, w)
-    seq = SeqState(cfg, w, pool, a.gpu_ctx)
+    st = State(cfg, w, pool, n_slots=a.slots, gpu_ctx=a.gpu_ctx)
+    slot = st.acquire()
 
     if a.needle:
         filler = ("The grass is green. The sky is blue. The sun is yellow. Here we go. There and back again. ")
@@ -86,7 +89,7 @@ def main():
     logits = None
     for s in range(0, len(ids), a.chunk):
         c0 = time.time()
-        logits = model.forward(seq, ids_t[s:s + a.chunk])
+        logits = model.prefill(st, slot, ids_t[s:s + a.chunk])
         for d in devs:
             torch.cuda.synchronize(d)
         n = min(a.chunk, len(ids) - s)
@@ -102,12 +105,12 @@ def main():
         out.append(nxt)
         if nxt in chat.end_ids:
             break
-        logits = model.forward(seq, torch.tensor([nxt]))
+        logits = model.decode(st, [slot], [nxt])
         nxt = sample(logits[-1].cpu(), a.temperature, a.top_p, gen)
     for d in devs:
         torch.cuda.synchronize(d)
     t_dec = time.time() - t1
-    print(f"decode: {len(out)} tok in {t_dec:.2f}s = {len(out) / t_dec:.2f} tok/s  (context {seq.pos})")
+    print(f"decode: {len(out)} tok in {t_dec:.2f}s = {len(out) / t_dec:.2f} tok/s  (context {st.pos[slot]})")
     print("---- output ----")
     print(chat.decode(out))
     for d in devs:

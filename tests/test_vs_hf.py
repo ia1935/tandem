@@ -16,7 +16,7 @@ import torch  # noqa: E402
 from transformers import Inkling2LoopForCausalLM, Inkling2LoopTextConfig  # noqa: E402
 
 from inkling.config import TextConfig  # noqa: E402
-from inkling.kv import HostKVPool, SeqState  # noqa: E402
+from inkling.kv import HostKVPool, State  # noqa: E402
 from inkling.model import Model  # noqa: E402
 from inkling.weights import LayerWeights, Weights  # noqa: E402
 
@@ -170,25 +170,28 @@ def hf_trace(m, ids):
     return outs, logits
 
 
-def run(T=48, chunk=7, prefill=20, gpu_ctx=10, page=16, verbose=False):
+def make_engine(hc, m, gpu_ctx, page, kv="bf16", n_slots=2):
+    cfg, w = to_engine(hc, m, torch.device("cpu"))
+    pool = HostKVPool(sum(v.is_global for v in cfg.visits), 512, page=page, n_kv=cfg.n_kv, hd=cfg.head_dim,
+                      dtype=kv, pin=False, log=lambda *_: None)
+    return cfg, Model(cfg, w), State(cfg, w, pool, n_slots=n_slots, gpu_ctx=gpu_ctx)
+
+
+def run(T=48, chunk=7, prefill=20, gpu_ctx=10, page=16, kv="bf16", verbose=False):
     """Every visit output and the logits vs transformers fp32, judged against transformers bf16's own floor."""
     hc, m = build_hf()
     ids = torch.randint(1, hc.unpadded_vocab_size, (T,))
     r16, l16 = hf_trace(m, ids)
     r32, l32 = hf_trace(copy.deepcopy(m).float(), ids)
-    dev = torch.device("cpu")
-    cfg, w = to_engine(hc, m, dev)
-    pool = HostKVPool(sum(v.is_global for v in cfg.visits), 256, page=page, n_kv=cfg.n_kv, hd=cfg.head_dim,
-                      pin=False, log=lambda *_: None)
-    eng = Model(cfg, w)
+    cfg, eng, st = make_engine(hc, m, gpu_ctx, page, kv)
     eng.trace = []
-    seq = SeqState(cfg, w, pool, gpu_ctx)
+    s = st.acquire()
     outs = []
-    for s in range(0, prefill, chunk):
-        part = ids[s:min(s + chunk, prefill)]
-        outs.append(eng.forward(seq, part, logits_last=part.shape[0]))
+    for c in range(0, prefill, chunk):
+        part = ids[c:min(c + chunk, prefill)]
+        outs.append(eng.prefill(st, s, part, logits_last=part.shape[0]))
     for t in range(prefill, T):
-        outs.append(eng.forward(seq, ids[t:t + 1]))
+        outs.append(eng.decode(st, [s], [int(ids[t])]))
     got = torch.cat(outs, 0)
     nv = len(cfg.visits)
     calls = len(eng.trace) // nv
@@ -201,14 +204,47 @@ def run(T=48, chunk=7, prefill=20, gpu_ctx=10, page=16, verbose=False):
         if verbose:
             print(f"   visit {i:2d} L{cfg.visits[i].layer:2d}: engine {e:.4f}  floor {f:.4f}")
     eng_kl, floor_kl = kl(l32, got).mean().item(), kl(l32, l16).mean().item()
-    print(f"T={T} chunk={chunk} prefill={prefill} gpu_ctx={gpu_ctx} page={page}: worst visit err/floor={worst:.2f}"
-          f"  logits KL engine={eng_kl:.2e} floor={floor_kl:.2e}")
+    print(f"T={T} chunk={chunk} prefill={prefill} gpu_ctx={gpu_ctx} page={page} kv={kv}: "
+          f"worst visit err/floor={worst:.2f}  logits KL engine={eng_kl:.2e} floor={floor_kl:.2e}")
     return worst <= 2.0 and eng_kl <= 3 * floor_kl + 1e-6
+
+
+def run_multi(lens=(40, 33, 45), prefills=(12, 5, 20), chunk=6, gpu_ctx=10, page=8):
+    """Several slots: interleaved prefills, then batched decode across slots; each vs its own reference."""
+    hc, m = build_hf()
+    m32 = copy.deepcopy(m).float()
+    seqs = [torch.randint(1, hc.unpadded_vocab_size, (n,)) for n in lens]
+    refs = [hf_trace(m, x)[1] for x in seqs], [hf_trace(m32, x)[1] for x in seqs]
+    cfg, eng, st = make_engine(hc, m, gpu_ctx, page, n_slots=len(lens))
+    slots = [st.acquire() for _ in lens]
+    outs = [[] for _ in lens]
+    for c in range(0, max(prefills), chunk):          # interleave prefill chunks across slots
+        for i, s in enumerate(slots):
+            if c < prefills[i]:
+                part = seqs[i][c:min(c + chunk, prefills[i])]
+                outs[i].append(eng.prefill(st, s, part, logits_last=part.shape[0]))
+    t = list(prefills)
+    while any(t[i] < lens[i] for i in range(len(lens))):
+        act = [i for i in range(len(lens)) if t[i] < lens[i]]
+        lg = eng.decode(st, [slots[i] for i in act], [int(seqs[i][t[i]]) for i in act])
+        for j, i in enumerate(act):
+            outs[i].append(lg[j:j + 1])
+            t[i] += 1
+    ok = True
+    for i in range(len(lens)):
+        got = torch.cat(outs[i], 0)
+        e, f = kl(refs[1][i], got).mean().item(), kl(refs[1][i], refs[0][i]).mean().item()
+        print(f"multi slot {i}: len {lens[i]} prefill {prefills[i]}: logits KL engine={e:.2e} floor={f:.2e}")
+        ok &= e <= 3 * f + 1e-6
+    return ok
 
 
 if __name__ == "__main__":
     res = [run(),
            run(T=40, chunk=40, prefill=40, gpu_ctx=0, page=8),     # one prefill, all host pages
-           run(T=40, chunk=3, prefill=1, gpu_ctx=64, page=8)]      # mostly decode, all GPU mirror
+           run(T=40, chunk=3, prefill=1, gpu_ctx=64, page=8),      # mostly decode, all GPU mirror
+           run_multi()]
+    print("int8 host KV (informational):")
+    run(T=48, chunk=7, prefill=20, gpu_ctx=0, page=8, kv="int8")
     print("PASS" if all(res) else "FAIL")
     sys.exit(0 if all(res) else 1)

@@ -50,20 +50,20 @@ def blocked(q, K, V, scale, state, key_block=8192, row_block=768):
     return torch.cat(ms, 1), torch.cat(ls, 1), torch.cat(accs, 1)
 
 
-def cpu_partial_pages(q_cpu, seq, vi, a, b, scale, state_cpu):
-    """Decode path: merge host-resident positions [a, b) into a CPU state. q_cpu [nkv, R, hd] bf16."""
-    gi = seq.gidx[vi]
+def cpu_partial_pages(q_cpu, st, s, vi, a, b, scale, state_cpu):
+    """Decode path: merge host-resident positions [a, b) of slot s into a CPU state. q_cpu [nkv, R, hd]."""
+    gi = st.gidx[vi]
+    pool = st.pool
     if os.environ.get("INKLING_CPU_ATTN", "cpp" if sys.platform.startswith("linux") else "torch") == "cpp":
         from .cpu_attn import ext
-        pages = torch.tensor(list(seq.host_range_pages(a, b)), dtype=torch.int64).view(-1, 3)
-        part = ext().cpu_attn(q_cpu.float().contiguous(), seq.pool.K, seq.pool.V, gi, pages, scale)
+        pages = torch.tensor(list(st.host_range_pages(s, a, b)), dtype=torch.int64).view(-1, 3)
+        part = ext().cpu_attn(q_cpu.float().contiguous(), pool.K, pool.V, pool.Ks, pool.Vs, gi, pages, scale)
         return merge(state_cpu, tuple(part))
-    st = state_cpu
-    for pg, lo, hi in seq.host_range_pages(a, b):
-        K = seq.pool.K[pg, gi, :, lo:hi]
-        V = seq.pool.V[pg, gi, :, lo:hi]
-        st = merge(st, partial(q_cpu, K, V, scale))
-    return st
+    acc = state_cpu
+    for pg, lo, hi in st.host_range_pages(s, a, b):
+        K, V = pool.read(pg, gi, lo, hi, torch.device("cpu"))
+        acc = merge(acc, partial(q_cpu.float(), K.float(), V.float(), scale))
+    return acc
 
 
 def group_rows(x, nkv, rep):
@@ -91,10 +91,11 @@ def near_bias(rel_g, q_pos, k_pos, window, is_global):
     return b.masked_fill(~valid, NEG)
 
 
-def attend(cfg, seq, visit, q, k, v, rel, sink, pos0):
-    """q [T,nh,hd] bf16, k/v [T,nkv,hd] bf16, rel [T,nh,ext] bf16, sink [T,nh] bf16 -> [T,nh,hd] bf16.
+def attend(cfg, st, s, visit, q, k, v, rel, sink, pos0):
+    """Slot s: q [T,nh,hd] bf16, k/v [T,nkv,hd] bf16, rel [T,nh,ext] bf16, sink [T,nh] bf16 -> [T,nh,hd] bf16.
 
-    Also stores the chunk's k/v in the sequence state.
+    Keys: far segment [0, near_start) from the GPU mirror then host pages (global visits only), near segment
+    [near_start, pos0) from the ring, then the chunk itself. Also stores the chunk's k/v.
     """
     T, nh, hd = q.shape
     nkv = cfg.n_kv
@@ -113,35 +114,25 @@ def attend(cfg, seq, visit, q, k, v, rel, sink, pos0):
     state = (sinkg, torch.ones_like(sinkg), torch.zeros(nkv, R, hd, dtype=F32, device=dev))
 
     near_start = max(0, pos0 - (W - 1))
-    if visit.is_global:
-        # far segment [0, near_start): no bias, every key visible to every query
-        if near_start > 0:
-            g = min(near_start, seq.gpu_ctx) if vi in seq.glob_gpu else 0
-            if g > 0:
-                Kg, Vg = seq.glob_gpu[vi]
-                state = blocked(qg, Kg[:, :g], Vg[:, :g], scale, state)
-            if near_start > g:
-                if T == 1:   # decode: attend over host RAM on the CPU, only q and the partial cross PCIe
-                    cs = tuple(x.cpu() for x in state)
-                    cs = cpu_partial_pages(qg.cpu(), seq, vi, g, near_start, scale, cs)
-                    state = tuple(x.to(dev) for x in cs)
-                else:        # prefill: stream host pages to the GPU
-                    for pg, lo, hi in seq.host_range_pages(g, near_start):
-                        gi = seq.gidx[vi]
-                        Kp = seq.pool.K[pg, gi].to(dev, non_blocking=True)[:, lo:hi]
-                        Vp = seq.pool.V[pg, gi].to(dev, non_blocking=True)[:, lo:hi]
-                        state = blocked(qg, Kp, Vp, scale, state)
-        Kpast, Vpast = seq.gather_global(vi, near_start, pos0, dev)
-    else:
-        if pos0 > near_start:
-            Kr, Vr = seq.local[vi]
-            idx = torch.arange(near_start, pos0, device=dev) % W
-            Kpast, Vpast = Kr[:, idx], Vr[:, idx]
-        else:
-            Kpast = Vpast = None
+    if visit.is_global and near_start > 0:
+        g = st.mirror_len(s, vi, near_start)
+        if g > 0:
+            Kg, Vg = st.mirror[vi]
+            state = blocked(qg, Kg[s, :, :g], Vg[s, :, :g], scale, state)
+        if near_start > g:
+            if T == 1:   # decode: attend over host RAM on the CPU, only q and the partial cross PCIe
+                cs = tuple(x.cpu() for x in state)
+                cs = cpu_partial_pages(qg.cpu(), st, s, vi, g, near_start, scale, cs)
+                state = tuple(x.to(dev) for x in cs)
+            else:        # prefill: stream host pages to the GPU
+                gi = st.gidx[vi]
+                for pg, lo, hi in st.host_range_pages(s, g, near_start):
+                    Kp, Vp = st.pool.read(pg, gi, lo, hi, dev)
+                    state = blocked(qg, Kp, Vp, scale, state)
 
-    # near segment: stored [near_start, pos0) + current chunk, with relative bias and causal/window mask
-    if Kpast is not None:
+    # near segment: ring [near_start, pos0) + current chunk, with relative bias and causal/window mask
+    if pos0 > near_start:
+        Kpast, Vpast = st.read_ring(s, vi, near_start, pos0)
         Kn, Vn = torch.cat([Kpast, kt], 1), torch.cat([Vpast, vt], 1)
     else:
         Kn, Vn = kt, vt
@@ -151,19 +142,13 @@ def attend(cfg, seq, visit, q, k, v, rel, sink, pos0):
     for r0 in range(0, R, rows):
         r1 = min(R, r0 + rows)
         bias = near_bias(relg[:, r0:r1], q_pos[r0:r1], k_pos, W, visit.is_global)
-        st = (state[0][:, r0:r1], state[1][:, r0:r1], state[2][:, r0:r1])
-        st = merge(st, partial(qg[:, r0:r1], Kn, Vn, scale, bias))
-        ms.append(st[0]); ls.append(st[1]); accs.append(st[2])
+        sub = (state[0][:, r0:r1], state[1][:, r0:r1], state[2][:, r0:r1])
+        sub = merge(sub, partial(qg[:, r0:r1], Kn, Vn, scale, bias))
+        ms.append(sub[0]); ls.append(sub[1]); accs.append(sub[2])
     m, l, acc = torch.cat(ms, 1), torch.cat(ls, 1), torch.cat(accs, 1)
     out = (acc / l[..., None]).to(BF)
 
-    # store this chunk's k/v
     if visit.is_global:
-        seq.write_global(vi, pos0, kt, vt)
-    else:
-        Kr, Vr = seq.local[vi]
-        n = min(T, W)
-        idx = torch.arange(pos0 + T - n, pos0 + T, device=dev) % W
-        Kr[:, idx] = kt[:, T - n:]
-        Vr[:, idx] = vt[:, T - n:]
+        st.write_global(s, vi, pos0, kt, vt)
+    st.write_ring(s, vi, pos0, kt, vt)
     return ungroup_rows(out, T, nkv, rep)
