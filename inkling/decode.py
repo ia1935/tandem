@@ -107,11 +107,29 @@ class Decoder:
             cin = c.map(lambda t: torch.empty_like(t, device=dev))
             g = torch.cuda.CUDAGraph()
             with torch.cuda.device(dev):
-                with torch.cuda.graph(g):
+                with torch.cuda.graph(g, stream=self._capture_stream(dev)):
                     out = self._run_seg(batch, cin.map(lambda t: t), i) if i < len(self.segs) else self._head(cin)
             parts.append((dev, cin, g, out))
             c = out if i < len(self.segs) else None
+        self._keep = getattr(self, "_keep", []) + [batch]   # its index tensors are baked into the graphs
         return parts
+
+    def _capture_stream(self, dev):
+        """A side stream per device whose cuBLAS handle/workspace exist before capture (no state touched)."""
+        self._streams = getattr(self, "_streams", {})
+        if dev not in self._streams:
+            s = torch.cuda.Stream(device=dev)
+            s.wait_stream(torch.cuda.current_stream(dev))
+            with torch.cuda.stream(s):
+                for dt in (torch.bfloat16, torch.float32):
+                    a = torch.randn(64, 64, device=dev, dtype=dt)
+                    (a @ a).sum()
+                    torch.bmm(a[None].expand(3, -1, -1), a[None].expand(3, -1, -1))
+                    torch.matmul(a.view(8, 8, 64), a.t())
+            torch.cuda.current_stream(dev).wait_stream(s)
+            torch.cuda.synchronize(dev)
+            self._streams[dev] = s
+        return self._streams[dev]
 
     def _replay(self, parts, x0):
         src = Carry(x0)
