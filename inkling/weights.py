@@ -1,4 +1,5 @@
 """Load the original checkpoint onto two GPUs (layer split) plus host memory (token embedding)."""
+import os
 import time
 from dataclasses import dataclass, field
 
@@ -90,7 +91,8 @@ def load_weights(ckpt: str, cfg: TextConfig, devs, split: int = 13, log=print) -
             if name.endswith("sconv.weight"):
                 x = x.view(x.shape[0], -1)  # [C, 4], tap 3 = current token
             lw.t[name] = x.to(dev).contiguous()
-        stack_attention(lw.t, cfg.is_global(L))
+        if os.environ.get("INKLING_STACK", "1") == "1":
+            stack_attention(lw.t, cfg.is_global(L))
         # depth-attention queries: attn_queries.N belongs to layer N+1, mlp_queries.N to layer N
         if L > 0:
             q = get(f"attn_res.attn_queries.{L - 1}", dev, F32)

@@ -54,3 +54,15 @@ New best: `bench/configs/graphs-exp.json`.
 
 Next decode gap (arithmetic): experts are 1.84 GB/token through a GEMV measured at 78-103 GB/s (NVFP4)
 -> ~20 ms of the ~52 ms step; 330 GB/s available.
+
+### 23:29 GEMV tune + FlexAttention prefill (6c0e…, configs best-v1/gemv-tune/flex)
+| run | c1 | c2 | c4 | prefill 2K | prefill 16K |
+|---|---:|---:|---:|---:|---:|
+| ctl-a (best-v1) | 19.20 | 25.73 | 32.51 | 404 | 323 |
+| gemv | 19.79 | 27.22 | 34.81 | 404 | 323 |
+| ctl-b (best-v1) | 19.18 | 25.73 | 32.54 | 404 | 323 |
+| flex (+gemv) | 19.82 | 27.22 | 34.86 | **492** | **447** |
+| ctl-c (gemv) | 19.81 | 27.24 | 34.88 | 404 | 323 |
+| flex-grouped | OOM (cuda:1, unfused grouped MoE intermediates) | | | | |
+GEMV accepted: c1 +3%, c2 +6%, c4 +7% (noise <0.2%). Flex accepted: prefill 2K +22%, 16K +38%, decode unchanged.
+Grouped MoE: fused act epilogue + atomic scatter in w2 (no [R,2F] / [R,H] intermediates); re-queued.

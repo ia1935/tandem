@@ -194,14 +194,13 @@ class Model:
         pair_of_row, tile_e, R = plan(idx, cfg.n_experts, BM)
         valid = pair_of_row >= 0
         tok_of_row = torch.where(valid, pair_of_row // k, -1)
-        gu = grouped_gemm(lw.w13, u.contiguous(), tok_of_row, tile_e, BM)            # [R, 2F] bf16
-        g, up = gu[:, 0::2].float(), gu[:, 1::2].float()
-        act = (softcap(g, cfg.gate_cap) * torch.sigmoid(g) * softcap(up, cfg.up_cap)).to(BF)
+        act = grouped_gemm(lw.w13, u.contiguous(), tok_of_row, tile_e, BM, epi=1,
+                           caps=(cfg.gate_cap, cfg.up_cap))                           # [R, F] bf16
         rows = torch.where(valid, torch.arange(R, device=u.device), -1)
-        o = grouped_gemm(lw.w2, act.contiguous(), rows, tile_e, BM)                    # [R, H] bf16
-        pv = pair_of_row[valid]
+        rw = torch.where(valid, wts.flatten()[pair_of_row.clamp(min=0)], 0.0).float().contiguous()
         out = torch.zeros(u.shape[0], cfg.hidden, dtype=F32, device=u.device)
-        out.index_add_(0, pv // k, o[valid].float() * wts.flatten()[pv][:, None])
+        grouped_gemm(lw.w2, act, rows, tile_e, BM, epi=2, out=out, route_w=rw,
+                     tok=tok_of_row.clamp(min=0).contiguous())
         return out.to(BF)
 
     def _conv(self, batch, x, w, tails):
@@ -216,7 +215,14 @@ class Model:
         pos, rows = batch.on(hq.device)
         nq, nr = nh * hd, nh * cfg.d_rel
         dw_k = dw_v = None
-        if not visit.is_global and hk is hq and hv is hq:       # one GEMV for every projection
+        if "attn.stack_q" not in t:                              # unstacked weights (INKLING_STACK=0)
+            q, gate_x = hq @ t["attn.wq_du.weight"].t(), hq @ t["attn.gate_attn.weight"].t()
+            rel, sink = hq @ t["attn.wr_du.weight"].t(), hq @ t["attn.attn_sink_proj.weight"].t()
+            k, v = hk @ t["attn.wk_dv.weight"].t(), hv @ t["attn.wv_dv.weight"].t()
+            if visit.is_global:
+                dw_k = hk @ t["attn.k_sconv.weight_proj"].t()
+                dw_v = hv @ t["attn.v_sconv.weight_proj"].t()
+        elif not visit.is_global and hk is hq and hv is hq:     # one GEMV for every projection
             y = hq @ t["attn.stack_all"].t()
             q, gate_x, rel, sink, k, v = y.split([nq, nq, nr, nh, nkv * hd, nkv * hd], dim=-1)
         else:

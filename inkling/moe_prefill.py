@@ -10,9 +10,16 @@ from .kernels import _e2m1, _e4m3
 
 
 @triton.jit
-def _grouped(x_ptr, arow_ptr, tile_e_ptr, codes_ptr, scale_ptr, fac_ptr, out_ptr,
-             N, K, stride_ce, stride_cr, stride_se, stride_sr,
-             NVFP4: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+def _softcap(x, c):
+    return c * (2.0 * tl.sigmoid(2.0 * x / c) - 1.0)      # c * tanh(x / c)
+
+
+@triton.jit
+def _grouped(x_ptr, arow_ptr, tile_e_ptr, codes_ptr, scale_ptr, fac_ptr, out_ptr, w_ptr, tok_ptr,
+             N, K, stride_ce, stride_cr, stride_se, stride_sr, GCAP, UCAP,
+             NVFP4: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, EPI: tl.constexpr):
+    """EPI 0: store bf16 [R, N]. EPI 1 (w13): store act = softcap(g)*sigmoid(g)*softcap(u) [R, N/2] bf16 from the
+    interleaved gate/up rows. EPI 2 (w2): atomically add bf16(y) * route_weight[row] into out[token] (fp32)."""
     pm = tl.program_id(0)
     pn = tl.program_id(1)
     e = tl.load(tile_e_ptr + pm).to(tl.int64)
@@ -52,8 +59,23 @@ def _grouped(x_ptr, arow_ptr, tile_e_ptr, codes_ptr, scale_ptr, fac_ptr, out_ptr
                          other=127).to(tl.float32)
             wv = tl.reshape(tl.reshape(_e4m3(c), (BN, BK // 32, 32)) * tl.exp2(sc - 127.0)[:, :, None], (BN, BK))
             acc = tl.dot(xa, tl.trans(wv.to(tl.bfloat16)), acc)
-    tl.store(out_ptr + rows[:, None].to(tl.int64) * N + n[None, :], acc.to(tl.bfloat16),
-             mask=amask[:, None] & nmask[None, :])
+    if EPI == 0:
+        tl.store(out_ptr + rows[:, None].to(tl.int64) * N + n[None, :], acc.to(tl.bfloat16),
+                 mask=amask[:, None] & nmask[None, :])
+    elif EPI == 1:
+        g, u = tl.split(tl.reshape(acc, (BM, BN // 2, 2)))
+        g = g.to(tl.bfloat16).to(tl.float32)
+        u = u.to(tl.bfloat16).to(tl.float32)
+        act = _softcap(g, GCAP) * tl.sigmoid(g) * _softcap(u, UCAP)
+        nh = pn * (BN // 2) + tl.arange(0, BN // 2)
+        tl.store(out_ptr + rows[:, None].to(tl.int64) * (N // 2) + nh[None, :], act.to(tl.bfloat16),
+                 mask=amask[:, None] & (nh < N // 2)[None, :])
+    else:
+        wr = tl.load(w_ptr + rows, mask=amask, other=0.0)
+        tok = tl.load(tok_ptr + rows, mask=amask, other=0).to(tl.int64)
+        val = acc.to(tl.bfloat16).to(tl.float32) * wr[:, None]
+        tl.atomic_add(out_ptr + tok[:, None] * N + n[None, :], val, mask=amask[:, None] & nmask[None, :],
+                      sem="relaxed")
 
 
 def plan(idx, n_experts, BM):
@@ -80,16 +102,24 @@ def plan(idx, n_experts, BM):
 TILES = {True: (128, 64, 64, 4, 2), False: (64, 128, 32, 4, 3)}
 
 
-def grouped_gemm(m, x, a_row, tile_e, BM, BN=None, BK=None, warps=None, stages=None):
-    """m: ExpertMatrix; x [*, K] bf16; a_row [R] (row of x per padded row, -1 pad) -> bf16 [R, m.rows]."""
+def grouped_gemm(m, x, a_row, tile_e, BM, BN=None, BK=None, warps=None, stages=None,
+                 epi=0, caps=(4.0, 25.0), out=None, route_w=None, tok=None):
+    """m: ExpertMatrix; x [*, K] bf16; a_row [R] (row of x per padded row, -1 pad).
+    epi 0 -> bf16 [R, m.rows]; epi 1 -> activations bf16 [R, m.rows/2]; epi 2 -> adds into `out` [T, m.rows]."""
     _, bn, bk, wp, sg = TILES[m.nvfp4]
     BN, BK, warps, stages = BN or bn, BK or bk, warps or wp, stages or sg
     R = a_row.shape[0]
-    out = torch.empty(R, m.rows, dtype=torch.bfloat16, device=x.device)
+    if epi == 0:
+        out = torch.empty(R, m.rows, dtype=torch.bfloat16, device=x.device)
+    elif epi == 1:
+        out = torch.empty(R, m.rows // 2, dtype=torch.bfloat16, device=x.device)
     fac = m.factor if m.nvfp4 else m.codes
+    dummy = a_row
     grid = (R // BM, triton.cdiv(m.rows, BN))
     with torch.cuda.device(x.device):
-        _grouped[grid](x, a_row, tile_e, m.codes, m.scale, fac, out, m.rows, m.cols,
-                       m.codes.stride(0), m.codes.stride(1), m.scale.stride(0), m.scale.stride(1),
-                       NVFP4=m.nvfp4, BM=BM, BN=BN, BK=BK, num_warps=warps, num_stages=stages)
+        _grouped[grid](x, a_row, tile_e, m.codes, m.scale, fac, out,
+                       route_w if route_w is not None else dummy, tok if tok is not None else dummy,
+                       m.rows, m.cols, m.codes.stride(0), m.codes.stride(1), m.scale.stride(0), m.scale.stride(1),
+                       caps[0], caps[1], NVFP4=m.nvfp4, BM=BM, BN=BN, BK=BK, EPI=epi,
+                       num_warps=warps, num_stages=stages)
     return out
