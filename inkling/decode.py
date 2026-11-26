@@ -107,7 +107,11 @@ class Decoder:
             cin = c.map(lambda t: torch.empty_like(t, device=dev))
             g = torch.cuda.CUDAGraph()
             with torch.cuda.device(dev):
-                with torch.cuda.graph(g, stream=self._capture_stream(dev)):
+                # one memory pool per device shared by every captured graph: graphs never run concurrently,
+                # and each graph's live outputs are held by `parts`, so the allocator never hands them out
+                self._pools = getattr(self, "_pools", {})
+                pool = self._pools.setdefault(dev, torch.cuda.graph_pool_handle())
+                with torch.cuda.graph(g, pool=pool, stream=self._capture_stream(dev)):
                     out = self._run_seg(batch, cin.map(lambda t: t), i) if i < len(self.segs) else self._head(cin)
             parts.append((dev, cin, g, out))
             c = out if i < len(self.segs) else None
