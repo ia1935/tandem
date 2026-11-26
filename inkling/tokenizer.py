@@ -1,4 +1,5 @@
 """Tokenizer + chat template from the checkpoint (no transformers dependency)."""
+import re
 from pathlib import Path
 
 import jinja2
@@ -14,7 +15,10 @@ class Chat:
             raise ValueError(msg)
 
         env.globals["raise_exception"] = raise_exception
-        self.template = env.from_string((Path(ckpt) / "chat_template.jinja").read_text())
+        src = (Path(ckpt) / "chat_template.jinja").read_text()
+        # transformers' {% generation %} marker only tags assistant spans for training masks
+        src = re.sub(r"\{%-?\s*(end)?generation\s*-?%\}", "", src)
+        self.template = env.from_string(src)
         self.end_ids = {self.tok.token_to_id(t) for t in ("<|content_model_end_sampling|>",)}
         self.end_ids.add(200006)
 
