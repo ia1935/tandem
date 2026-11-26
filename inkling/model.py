@@ -60,7 +60,7 @@ def dynamic_conv(x, dyn_in, w_proj, static_w, tail, n_heads):
     """Global K/V conv: taps = static[lag] + per-token projection, lag 0 = current. x [T,C] bf16."""
     T, C = x.shape
     K = static_w.shape[0]
-    dw = (dyn_in @ w_proj.t()).float().view(T, n_heads, 1, K)
+    dw = (dyn_in if w_proj is None else dyn_in @ w_proj.t()).float().view(T, n_heads, 1, K)
     weights = static_w.t().reshape(n_heads, C // n_heads, K) + dw            # [T, nh, hd, K]
     xf = x.float()
     ctx = torch.cat([tail, xf.t()], dim=1)                                    # [C, T+3]
@@ -83,7 +83,7 @@ def static_conv_rows(x, w, tails, idx):
 def dynamic_conv_rows(x, dyn_in, w_proj, static_w, tails, idx, n_heads):
     B, C = x.shape
     K = static_w.shape[0]
-    dw = (dyn_in @ w_proj.t()).float().view(B, n_heads, 1, K)
+    dw = (dyn_in if w_proj is None else dyn_in @ w_proj.t()).float().view(B, n_heads, 1, K)
     weights = static_w.t().reshape(n_heads, C // n_heads, K) + dw
     xf = x.float()
     ctx = torch.cat([tails[idx], xf[:, :, None]], dim=2)                     # [B, C, 4], last = current
@@ -214,28 +214,40 @@ class Model:
         T = hq.shape[0]
         nh, nkv, hd = cfg.n_heads, cfg.n_kv, cfg.head_dim
         pos, rows = batch.on(hq.device)
-        q = (hq @ t["attn.wq_du.weight"].t()).view(T, nh, hd)
-        q = l2clip(q.float() * t["attn.q_l2_clip.scale"].float(), cfg.qk_clip).to(BF)
-        rel = (hq @ t["attn.wr_du.weight"].t()).view(T, nh, cfg.d_rel)
-        rel = l2clip(rel.float() * t["attn.rel_l2_clip.scale"].float(), cfg.rel_clip).to(BF)
+        nq, nr = nh * hd, nh * cfg.d_rel
+        dw_k = dw_v = None
+        if not visit.is_global and hk is hq and hv is hq:       # one GEMV for every projection
+            y = hq @ t["attn.stack_all"].t()
+            q, gate_x, rel, sink, k, v = y.split([nq, nq, nr, nh, nkv * hd, nkv * hd], dim=-1)
+        else:
+            y = hq @ t["attn.stack_q"].t()
+            q, gate_x, rel, sink = y.split([nq, nq, nr, nh], dim=-1)
+            if visit.is_global:
+                yk = hk @ t["attn.stack_k"].t()
+                yv = hv @ t["attn.stack_v"].t()
+                k, dw_k = yk.split([nkv * hd, yk.shape[-1] - nkv * hd], dim=-1)
+                v, dw_v = yv.split([nkv * hd, yv.shape[-1] - nkv * hd], dim=-1)
+            else:
+                k = hk @ t["attn.wk_dv.weight"].t()
+                v = hv @ t["attn.wv_dv.weight"].t()
+        q = l2clip(q.reshape(T, nh, hd).float() * t["attn.q_l2_clip.scale"].float(), cfg.qk_clip).to(BF)
+        rel = l2clip(rel.reshape(T, nh, cfg.d_rel).float() * t["attn.rel_l2_clip.scale"].float(), cfg.rel_clip).to(BF)
         if visit.is_global:
             tau = cfg.tau(pos)[:, None, None]
             q = (q.float() * tau).to(BF)
             rel = (rel.float() * tau).to(BF)
         rel_logits = rel @ t["attn.rel_logits_proj.proj"]                     # [T, nh, ext] bf16
-        sink = hq @ t["attn.attn_sink_proj.weight"].t()                        # [T, nh]
-        k = hk @ t["attn.wk_dv.weight"].t()
-        v = hv @ t["attn.wv_dv.weight"].t()
+        k, v = k.contiguous(), v.contiguous()
         tails = st.tails[visit.index]
         if visit.is_global:
             kp, vp = "attn.k_sconv.", "attn.v_sconv."
             if batch.single:
                 s0 = batch.slots[0]
-                k = dynamic_conv(k, hk, t[kp + "weight_proj"], t[kp + "static_w"], tails["k"][s0], nkv)
-                v = dynamic_conv(v, hv, t[vp + "weight_proj"], t[vp + "static_w"], tails["v"][s0], nkv)
+                k = dynamic_conv(k, dw_k, None, t[kp + "static_w"], tails["k"][s0], nkv)
+                v = dynamic_conv(v, dw_v, None, t[vp + "static_w"], tails["v"][s0], nkv)
             else:
-                k = dynamic_conv_rows(k, hk, t[kp + "weight_proj"], t[kp + "static_w"], tails["k"], rows, nkv)
-                v = dynamic_conv_rows(v, hv, t[vp + "weight_proj"], t[vp + "static_w"], tails["v"], rows, nkv)
+                k = dynamic_conv_rows(k, dw_k, None, t[kp + "static_w"], tails["k"], rows, nkv)
+                v = dynamic_conv_rows(v, dw_v, None, t[vp + "static_w"], tails["v"], rows, nkv)
         else:
             k = self._conv(batch, k, t["attn.k_sconv.weight"], tails["k"])
             v = self._conv(batch, v, t["attn.v_sconv.weight"], tails["v"])
@@ -249,7 +261,7 @@ class Model:
             outs = [attend(cfg, st, s, visit, q[a:b], k[a:b], v[a:b], rel_logits[a:b], sink[a:b], p0)
                     for s, a, b, p0 in batch.groups]
         o = outs[0] if len(outs) == 1 else torch.cat(outs, 0)                  # [T, nh, hd] bf16
-        gate = torch.sigmoid((hq @ t["attn.gate_attn.weight"].t()).float())
+        gate = torch.sigmoid(gate_x.float())
         o = (o.reshape(T, nh * hd).float() * gate).to(BF)
         return o @ t["attn.wo_ud.weight"].t()
 

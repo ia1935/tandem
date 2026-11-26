@@ -18,7 +18,7 @@ from transformers import Inkling2LoopForCausalLM, Inkling2LoopTextConfig  # noqa
 from inkling.config import TextConfig  # noqa: E402
 from inkling.kv import HostKVPool, State  # noqa: E402
 from inkling.model import Model  # noqa: E402
-from inkling.weights import LayerWeights, Weights  # noqa: E402
+from inkling.weights import LayerWeights, Weights, stack_attention  # noqa: E402
 
 BF, F32 = torch.bfloat16, torch.float32
 KEEP_FP32 = ("e_score_correction_bias", "mlp.gate.weight", "post_attention_convolution", "post_mlp_convolution",
@@ -131,6 +131,7 @@ def to_engine(hc, m, dev):
                         or ck == "mlp.gate.weight":
                     x = x.float()
                 lw.t[ck] = x.to(dev).contiguous()
+        stack_attention(lw.t, cfg.is_global(L))
         if L > 0:
             lw.t["attn_query"] = sd[pre + "attention_input.query"].float().view(-1, cfg.hidden)
         lw.t["mlp_query"] = sd[pre + "mlp_input.query"].float().view(1, cfg.hidden)

@@ -34,6 +34,28 @@ class Weights:
     msg_q_by_dev: dict = field(default_factory=dict)
 
 
+STACK_Q = ("attn.wq_du.weight", "attn.gate_attn.weight", "attn.wr_du.weight", "attn.attn_sink_proj.weight")
+
+
+def stack_attention(t, is_global):
+    """Projections that read the same input become one matrix (bigger GEMVs); the old names become views."""
+    def stack(new, names):
+        big = torch.cat([t[n] for n in names], 0).contiguous()
+        r = 0
+        for n in names:
+            k = t[n].shape[0]
+            t[n] = big[r:r + k]
+            r += k
+        t[new] = big
+    if is_global:
+        stack("attn.stack_q", STACK_Q)
+        stack("attn.stack_k", ("attn.wk_dv.weight", "attn.k_sconv.weight_proj"))
+        stack("attn.stack_v", ("attn.wv_dv.weight", "attn.v_sconv.weight_proj"))
+    else:
+        stack("attn.stack_all", STACK_Q + ("attn.wk_dv.weight", "attn.wv_dv.weight"))
+        t["attn.stack_q"] = t["attn.stack_all"][: sum(t[n].shape[0] for n in STACK_Q)]
+
+
 def layer_device(cfg: TextConfig, layer: int, devs, split: int):
     return devs[0] if layer < split else devs[1]
 
@@ -68,6 +90,7 @@ def load_weights(ckpt: str, cfg: TextConfig, devs, split: int = 13, log=print) -
             if name.endswith("sconv.weight"):
                 x = x.view(x.shape[0], -1)  # [C, 4], tap 3 = current token
             lw.t[name] = x.to(dev).contiguous()
+        stack_attention(lw.t, cfg.is_global(L))
         # depth-attention queries: attn_queries.N belongs to layer N+1, mlp_queries.N to layer N
         if L > 0:
             q = get(f"attn_res.attn_queries.{L - 1}", dev, F32)
