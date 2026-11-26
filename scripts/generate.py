@@ -44,6 +44,7 @@ def main():
     ap.add_argument("--gpu-ctx", type=int, default=16384)
     ap.add_argument("--kv", default="int8", choices=["int8", "bf16"])
     ap.add_argument("--slots", type=int, default=1)
+    ap.add_argument("--graphs", action="store_true")
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--devs", default="1,0", help="CUDA ids: first holds layers < split + head")
@@ -58,6 +59,7 @@ def main():
     w = load_weights(a.ckpt, cfg, devs, a.split)
     pool = HostKVPool(sum(v.is_global for v in cfg.visits), a.pool_tokens, dtype=a.kv)
     model = Model(cfg, w)
+    model.enable_graphs = a.graphs
     st = State(cfg, w, pool, n_slots=a.slots, gpu_ctx=a.gpu_ctx)
     slot = st.acquire()
 
