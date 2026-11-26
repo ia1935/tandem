@@ -95,16 +95,17 @@ class Model:
         wts = s.gather(1, idx)
         wts = wts / (wts.sum(-1, keepdim=True) + 1e-20) * cfg.route_scale
         out = torch.zeros(T, cfg.hidden, dtype=F32, device=u.device)
-        if T == 1:
-            # decode: the 8 selected experts are distinct; dequantize them once and batch
-            ids = idx[0]
-            W13 = lw.w13.dequant(ids)                  # [k, 2F, H] interleaved gate/up
-            W2 = lw.w2.dequant(ids)                    # [k, H, F]
-            gu = torch.bmm(u.expand(cfg.top_k, -1)[:, None, :], W13.transpose(1, 2))[:, 0]   # [k, 2F]
+        if T <= 16 and u.is_cuda:
+            # decode / small batches: fused stored-format GEMV per (token, expert) pair
+            from .kernels import moe_gemv
+            e_idx = idx.flatten().to(torch.int32)
+            tok = torch.arange(T, device=u.device, dtype=torch.int32).repeat_interleave(cfg.top_k)
+            gu = moe_gemv(lw.w13, u.contiguous(), tok, e_idx).to(BF)                 # [P, 2F]
             g, up = gu[:, 0::2].float(), gu[:, 1::2].float()
             act = (softcap(g, cfg.gate_cap) * torch.sigmoid(g) * softcap(up, cfg.up_cap)).to(BF)
-            o = torch.bmm(act[:, None, :], W2.transpose(1, 2))[:, 0]                       # [k, H] bf16
-            out += (o.float() * wts[0][:, None]).sum(0, keepdim=True)
+            pairs = torch.arange(e_idx.shape[0], device=u.device, dtype=torch.int32)
+            o = moe_gemv(lw.w2, act.contiguous(), pairs, e_idx).to(BF)               # [P, H]
+            out.index_add_(0, tok.long(), o.float() * wts.flatten()[:, None])
             return out.to(BF)
         flat = idx.flatten()
         order = torch.argsort(flat)

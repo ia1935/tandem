@@ -41,6 +41,9 @@ class ExpertMatrix:
 
     def dequant(self, experts: torch.Tensor) -> torch.Tensor:
         """bf16 [n, rows, cols] for the given expert ids (1-D long tensor on the same device)."""
+        if self.codes.is_cuda:
+            from .kernels import dequant
+            return dequant(self, experts.to(torch.int32))
         fp4_pair, e4m3, ue8m0 = luts(self.codes.device)
         codes = self.codes.index_select(0, experts).long()
         scale = self.scale.index_select(0, experts).long()
