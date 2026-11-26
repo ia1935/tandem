@@ -22,6 +22,17 @@ def _e2m1(n):
 
 
 @triton.jit
+def _e2m1_bits(n):
+    """E2M1 nibble -> fp32 by building the bit pattern (no exp2): e>0: 2^(e-1)(1+m/2); e=0: m/2."""
+    s = (n & 8).to(tl.uint32) << 28
+    e = ((n >> 1) & 3).to(tl.uint32)
+    m = (n & 1).to(tl.uint32)
+    norm = ((e + 126) << 23) | (m << 22)
+    sub = tl.where(m != 0, 126 << 23, 0).to(tl.uint32)
+    return (s | tl.where(e != 0, norm, sub)).to(tl.float32, bitcast=True)
+
+
+@triton.jit
 def _e4m3(b):
     b = b.to(tl.int32)
     e = (b >> 3) & 15
@@ -41,8 +52,8 @@ def _nvfp4_tile(codes_ptr, scale_ptr, e, rows, rmask, k0, stride_ce, stride_cr, 
     sb = k0 // 16 + tl.arange(0, BK // 16)
     sc = _e4m3(tl.load(scale_ptr + e * stride_se + rows[:, None] * stride_sr + sb[None, :],
                        mask=rmask[:, None], other=0)) * fac
-    lo = tl.reshape(_e2m1(byte & 15), (BR, BK // 16, 8)) * sc[:, :, None]
-    hi = tl.reshape(_e2m1(byte >> 4), (BR, BK // 16, 8)) * sc[:, :, None]
+    lo = tl.reshape(_e2m1_bits(byte & 15), (BR, BK // 16, 8)) * sc[:, :, None]
+    hi = tl.reshape(_e2m1_bits(byte >> 4), (BR, BK // 16, 8)) * sc[:, :, None]
     return lo.to(tl.bfloat16).to(tl.float32), hi.to(tl.bfloat16).to(tl.float32)
 
 
@@ -120,8 +131,13 @@ def _args(m):
     return (m.codes, m.scale, fac)
 
 
-def moe_gemv(m, x, x_idx, e_idx, BR=32):
+GEMV_CFG = {True: (32, 4), False: (32, 4)}   # nvfp4 / mxfp8 -> (rows per program, warps); see tests/sweep_gemv
+
+
+def moe_gemv(m, x, x_idx, e_idx, BR=None, warps=None):
     """m: ExpertMatrix; x [N, K] bf16 contiguous; x_idx/e_idx int32 [P] -> fp32 [P, rows]."""
+    br, wp = GEMV_CFG[m.nvfp4]
+    BR, warps = BR or br, warps or wp
     P = e_idx.shape[0]
     out = torch.empty(P, m.rows, dtype=torch.float32, device=x.device)
     codes, scale, fac = _args(m)
@@ -129,7 +145,7 @@ def moe_gemv(m, x, x_idx, e_idx, BR=32):
     with torch.cuda.device(x.device):
       _gemv[grid](codes, scale, fac, x, x_idx, e_idx, out, m.rows, m.cols,
                 codes.stride(0), codes.stride(1), scale.stride(0), scale.stride(1),
-                NVFP4=m.nvfp4, BR=BR, BK=BK, num_warps=4)
+                NVFP4=m.nvfp4, BR=BR, BK=BK, num_warps=warps)
     return out
 
 
