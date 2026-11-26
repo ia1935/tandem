@@ -43,7 +43,7 @@ def _e4m3(b):
 
 @triton.jit
 def _nvfp4_tile(codes_ptr, scale_ptr, e, rows, rmask, k0, stride_ce, stride_cr, stride_se, stride_sr, fac,
-                BR: tl.constexpr, BK: tl.constexpr):
+                BR: tl.constexpr, BK: tl.constexpr, BITS: tl.constexpr = True):
     """bf16-rounded weights for columns k0..k0+BK as (even, odd) fp32 tiles [BR, BK//16, 8]."""
     BKB: tl.constexpr = BK // 2
     jb = k0 // 2 + tl.arange(0, BKB)
@@ -52,8 +52,12 @@ def _nvfp4_tile(codes_ptr, scale_ptr, e, rows, rmask, k0, stride_ce, stride_cr, 
     sb = k0 // 16 + tl.arange(0, BK // 16)
     sc = _e4m3(tl.load(scale_ptr + e * stride_se + rows[:, None] * stride_sr + sb[None, :],
                        mask=rmask[:, None], other=0)) * fac
-    lo = tl.reshape(_e2m1_bits(byte & 15), (BR, BK // 16, 8)) * sc[:, :, None]
-    hi = tl.reshape(_e2m1_bits(byte >> 4), (BR, BK // 16, 8)) * sc[:, :, None]
+    if BITS:
+        lo = tl.reshape(_e2m1_bits(byte & 15), (BR, BK // 16, 8)) * sc[:, :, None]
+        hi = tl.reshape(_e2m1_bits(byte >> 4), (BR, BK // 16, 8)) * sc[:, :, None]
+    else:
+        lo = tl.reshape(_e2m1(byte & 15), (BR, BK // 16, 8)) * sc[:, :, None]
+        hi = tl.reshape(_e2m1(byte >> 4), (BR, BK // 16, 8)) * sc[:, :, None]
     return lo.to(tl.bfloat16).to(tl.float32), hi.to(tl.bfloat16).to(tl.float32)
 
 
@@ -72,7 +76,7 @@ def _mxfp8_tile(codes_ptr, scale_ptr, e, rows, rmask, k0, stride_ce, stride_cr, 
 @triton.jit
 def _gemv(codes_ptr, scale_ptr, fac_ptr, x_ptr, xi_ptr, ei_ptr, out_ptr, ROWS, K,
           stride_ce, stride_cr, stride_se, stride_sr,
-          NVFP4: tl.constexpr, BR: tl.constexpr, BK: tl.constexpr):
+          NVFP4: tl.constexpr, BR: tl.constexpr, BK: tl.constexpr, BITS: tl.constexpr):
     p = tl.program_id(0)
     rb = tl.program_id(1)
     e = tl.load(ei_ptr + p).to(tl.int64)
@@ -85,7 +89,7 @@ def _gemv(codes_ptr, scale_ptr, fac_ptr, x_ptr, xi_ptr, ei_ptr, out_ptr, ROWS, K
         fac = tl.load(fac_ptr + e)
         for k0 in range(0, K, BK):
             lo, hi = _nvfp4_tile(codes_ptr, scale_ptr, e, rows, rmask, k0, stride_ce, stride_cr, stride_se,
-                                 stride_sr, fac, BR, BK)
+                                 stride_sr, fac, BR, BK, BITS)
             j = k0 + 2 * tl.arange(0, BK // 2)
             xe = tl.reshape(tl.load(xrow + j).to(tl.float32), (BK // 16, 8))
             xo = tl.reshape(tl.load(xrow + j + 1).to(tl.float32), (BK // 16, 8))
@@ -131,13 +135,19 @@ def _args(m):
     return (m.codes, m.scale, fac)
 
 
-GEMV_CFG = {True: (32, 4), False: (32, 4)}   # nvfp4 / mxfp8 -> (rows per program, warps); see tests/sweep_gemv
+import os  # noqa: E402
+
+# INKLING_GEMV="nv_rows,nv_warps,mx_rows,mx_warps,bits" ; default = best from tests/sweep_gemv (2026-11-26)
+_g = [int(v) for v in os.environ.get("INKLING_GEMV", "16,1,16,2,1").split(",")]
+GEMV_CFG = {True: (_g[0], _g[1]), False: (_g[2], _g[3])}
+GEMV_BITS = bool(_g[4])
 
 
-def moe_gemv(m, x, x_idx, e_idx, BR=None, warps=None):
+def moe_gemv(m, x, x_idx, e_idx, BR=None, warps=None, bits=None):
     """m: ExpertMatrix; x [N, K] bf16 contiguous; x_idx/e_idx int32 [P] -> fp32 [P, rows]."""
     br, wp = GEMV_CFG[m.nvfp4]
     BR, warps = BR or br, warps or wp
+    bits = GEMV_BITS if bits is None else bits
     P = e_idx.shape[0]
     out = torch.empty(P, m.rows, dtype=torch.float32, device=x.device)
     codes, scale, fac = _args(m)
@@ -145,7 +155,7 @@ def moe_gemv(m, x, x_idx, e_idx, BR=None, warps=None):
     with torch.cuda.device(x.device):
       _gemv[grid](codes, scale, fac, x, x_idx, e_idx, out, m.rows, m.cols,
                 codes.stride(0), codes.stride(1), scale.stride(0), scale.stride(1),
-                NVFP4=m.nvfp4, BR=BR, BK=BK, num_warps=warps)
+                NVFP4=m.nvfp4, BR=BR, BK=BK, BITS=bits, num_warps=warps)
     return out
 
 

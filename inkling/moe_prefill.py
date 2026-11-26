@@ -76,8 +76,14 @@ def plan(idx, n_experts, BM):
     return pair_of_row, tile_e.to(torch.int32), total
 
 
-def grouped_gemm(m, x, a_row, tile_e, BM, BN=64, BK=64):
+# best tiles from tests/sweep_moe_prefill (T=2048, 2026-11-26): format -> (BM, BN, BK, warps, stages)
+TILES = {True: (128, 64, 64, 4, 2), False: (64, 128, 32, 4, 3)}
+
+
+def grouped_gemm(m, x, a_row, tile_e, BM, BN=None, BK=None, warps=None, stages=None):
     """m: ExpertMatrix; x [*, K] bf16; a_row [R] (row of x per padded row, -1 pad) -> bf16 [R, m.rows]."""
+    _, bn, bk, wp, sg = TILES[m.nvfp4]
+    BN, BK, warps, stages = BN or bn, BK or bk, warps or wp, stages or sg
     R = a_row.shape[0]
     out = torch.empty(R, m.rows, dtype=torch.bfloat16, device=x.device)
     fac = m.factor if m.nvfp4 else m.codes
@@ -85,5 +91,5 @@ def grouped_gemm(m, x, a_row, tile_e, BM, BN=64, BK=64):
     with torch.cuda.device(x.device):
         _grouped[grid](x, a_row, tile_e, m.codes, m.scale, fac, out, m.rows, m.cols,
                        m.codes.stride(0), m.codes.stride(1), m.scale.stride(0), m.scale.stride(1),
-                       NVFP4=m.nvfp4, BM=BM, BN=BN, BK=BK, num_warps=4, num_stages=2)
+                       NVFP4=m.nvfp4, BM=BM, BN=BN, BK=BK, num_warps=warps, num_stages=stages)
     return out

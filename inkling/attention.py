@@ -91,6 +91,55 @@ def near_bias(rel_g, q_pos, k_pos, window, is_global):
     return b.masked_fill(~valid, NEG)
 
 
+_FLEX = {}
+
+
+def _flex():
+    if "fn" not in _FLEX:
+        import torch._dynamo
+        from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+        torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
+        _FLEX["fn"] = torch.compile(flex_attention, dynamic=False)
+        _FLEX["mask"] = create_block_mask
+    return _FLEX["fn"], _FLEX["mask"]
+
+
+def near_flex(q, Kn, Vn, rel, sink, pos0, near_start, window, is_global):
+    """Near segment + sink with FlexAttention. q [T,nh,hd], Kn/Vn [nkv,S,hd], rel [T,nh,ext], sink [T,nh].
+    Returns the partial (m, l, acc) in grouped-row layout [nkv, rep*T(, hd)]."""
+    flex, create_block_mask = _flex()
+    T, nh, hd = q.shape
+    nkv, S, _ = Kn.shape
+    rep = nh // nkv
+    ext = rel.shape[-1]
+    dev = q.device
+    zero = torch.zeros(nkv, 1, hd, dtype=Kn.dtype, device=dev)      # sink key/value at index S
+    K = torch.cat([Kn, zero], 1)[None]
+    V = torch.cat([Vn, zero], 1)[None]
+    relh = rel.permute(1, 0, 2).float().contiguous()                 # [nh, T, ext]
+    sinkh = sink.t().float().contiguous()                            # [nh, T]
+    # tensors, not Python ints, so a new chunk position does not trigger a recompile
+    off = torch.tensor(pos0 - near_start, device=dev)                # q_idx -> key index of the same position
+    S_t = torch.tensor(S, device=dev)
+
+    def score_mod(score, b, h, qi, kv):
+        d = qi + off - kv
+        bias = torch.where((d >= 0) & (d < ext), relh[h, qi, d.clamp(0, ext - 1)], 0.0)
+        return torch.where(kv == S_t, sinkh[h, qi], score + bias)
+
+    def mask_mod(b, h, qi, kv):
+        d = qi + off - kv
+        ok = (d >= 0) if is_global else ((d >= 0) & (d < window))
+        return ok | (kv == S_t)
+
+    bm = create_block_mask(mask_mod, 1, None, T, S + 1, device=dev)
+    o, lse = flex(q.transpose(0, 1)[None], K, V, score_mod=score_mod, block_mask=bm, enable_gqa=True,
+                  return_lse=True, scale=hd ** -0.5)
+    o = o[0].float().view(nkv, rep, T, hd).reshape(nkv, rep * T, hd)
+    lse = lse[0].float().view(nkv, rep * T)
+    return lse, torch.ones_like(lse), o
+
+
 def attend(cfg, st, s, visit, q, k, v, rel, sink, pos0):
     """Slot s: q [T,nh,hd] bf16, k/v [T,nkv,hd] bf16, rel [T,nh,ext] bf16, sink [T,nh] bf16 -> [T,nh,hd] bf16.
 
@@ -111,7 +160,11 @@ def attend(cfg, st, s, visit, q, k, v, rel, sink, pos0):
     vt = v.transpose(0, 1).contiguous()
     R = qg.shape[1]
     q_pos = (torch.arange(T, device=dev) + pos0).repeat(rep)        # [R]
-    state = (sinkg, torch.ones_like(sinkg), torch.zeros(nkv, R, hd, dtype=F32, device=dev))
+    use_flex = os.environ.get("INKLING_ATTN", "torch") == "flex"
+    if use_flex:
+        state = (torch.full_like(sinkg, NEG), torch.zeros_like(sinkg), torch.zeros(nkv, R, hd, dtype=F32, device=dev))
+    else:
+        state = (sinkg, torch.ones_like(sinkg), torch.zeros(nkv, R, hd, dtype=F32, device=dev))
 
     near_start = max(0, pos0 - (W - 1))
     if visit.is_global and near_start > 0:
@@ -136,6 +189,13 @@ def attend(cfg, st, s, visit, q, k, v, rel, sink, pos0):
         Kn, Vn = torch.cat([Kpast, kt], 1), torch.cat([Vpast, vt], 1)
     else:
         Kn, Vn = kt, vt
+    if use_flex:                 # sink lives in the flex partial; `state` holds only the far segment
+        m, l, acc = merge(state, near_flex(q, Kn, Vn, rel, sink, pos0, near_start, W, visit.is_global))
+        out = (acc / l[..., None]).to(BF)
+        if visit.is_global:
+            st.write_global(s, vi, pos0, kt, vt)
+        st.write_ring(s, vi, pos0, kt, vt)
+        return ungroup_rows(out, T, nkv, rep)
     k_pos = torch.arange(near_start, pos0 + T, device=dev)
     rows = max(1, (64 << 20) // (nkv * Kn.shape[1] * 4))
     ms, ls, accs = [], [], []

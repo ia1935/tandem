@@ -21,22 +21,23 @@ for L, w in ((0, "w13"), (0, "w2"), (21, "w13"), (21, "w2")):
     xi = torch.zeros(8, device=dev, dtype=torch.int32)
     ref = torch.einsum("prk,k->pr", kernels.dequant(m, ids).float(), x[0].float())
     gb = 8 * (m.codes[0].numel() + m.scale[0].numel()) / 1e9
-    best = None
-    for BR in (8, 16, 32, 64):
+    for bits in ((True, False) if m.nvfp4 else (True,)):
+     best = None
+     for BR in (8, 16, 32, 64):
         for warps in (1, 2, 4, 8):
             try:
-                y = kernels.moe_gemv(m, x, xi, ids, BR=BR, warps=warps)
+                y = kernels.moe_gemv(m, x, xi, ids, BR=BR, warps=warps, bits=bits)
                 err = ((y - ref).abs().max() / ref.abs().max()).item()
                 torch.cuda.synchronize(dev)
                 t = time.perf_counter()
                 for _ in range(50):
-                    kernels.moe_gemv(m, x, xi, ids, BR=BR, warps=warps)
+                    kernels.moe_gemv(m, x, xi, ids, BR=BR, warps=warps, bits=bits)
                 torch.cuda.synchronize(dev)
                 dt = (time.perf_counter() - t) / 50
                 if err < 1e-4 and (best is None or dt < best[0]):
                     best = (dt, BR, warps)
             except Exception as e:  # noqa: BLE001
                 print("fail", BR, warps, type(e).__name__)
-    dt, BR, warps = best
-    print(f"L{L} {w} {'nvfp4' if m.nvfp4 else 'mxfp8'}: best BR={BR} warps={warps} {dt * 1e6:.0f} us "
-          f"= {gb / dt:.0f} GB/s")
+     dt, BR, warps = best
+     print(f"L{L} {w} {'nvfp4' if m.nvfp4 else 'mxfp8'} bits={bits}: best BR={BR} warps={warps} "
+           f"{dt * 1e6:.0f} us = {gb / dt:.0f} GB/s")

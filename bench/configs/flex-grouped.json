@@ -1,0 +1,1 @@
+{"gpu_ctx": 16384, "chunk": 2048, "kv": "int8", "slots": 4, "pool_tokens": 262144, "metrics": ["c1", "c2", "c4", "prefill2k", "prefill16k"], "graphs": true, "env": {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True", "INKLING_GEMV": "16,1,16,2,1", "INKLING_ATTN": "flex", "INKLING_MOE_PREFILL": "grouped"}}

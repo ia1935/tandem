@@ -158,7 +158,7 @@ class Model:
             o = moe_gemv(lw.w2, act.contiguous(), pairs, e_idx).to(BF)               # [P, H]
             out.index_add_(0, tok.long(), o.float() * wts.flatten()[:, None])
             return out.to(BF)
-        if u.is_cuda and os.environ.get("INKLING_MOE_PREFILL", "grouped") == "grouped":
+        if u.is_cuda and os.environ.get("INKLING_MOE_PREFILL", "loop") == "grouped":
             return self._moe_grouped(lw, u, idx, wts)
         flat = idx.flatten()
         order = torch.argsort(flat)
@@ -185,10 +185,11 @@ class Model:
                 out.index_add_(0, tk, o.float() * w_sorted[a:b, None])
         return out.to(BF)
 
-    def _moe_grouped(self, lw, u, idx, wts, BM=64):
+    def _moe_grouped(self, lw, u, idx, wts):
         """Prefill MoE: two grouped GEMMs over pairs sorted by expert, weights decoded in-kernel."""
-        from .moe_prefill import grouped_gemm, plan
+        from .moe_prefill import TILES, grouped_gemm, plan
         cfg = self.cfg
+        BM = TILES[lw.w13.nvfp4][0]
         k = cfg.top_k
         pair_of_row, tile_e, R = plan(idx, cfg.n_experts, BM)
         valid = pair_of_row >= 0
