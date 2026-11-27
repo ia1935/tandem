@@ -41,7 +41,8 @@ text = ("A lighthouse is a tower with a bright lamp and a system of lenses at th
         "modern ones use electric lamps or LEDs, often powered by solar panels and batteries. ") * int(os.environ.get("REP", "40"))
 ids = Chat(ck).encode(text)
 P = int(os.environ.get("P", "24"))   # e.g. P=2000: decode crosses the 1024-far mirror bucket
-m.prefill(st, s, torch.tensor(ids[:P]))
+for a in range(0, P, 2048):
+    m.prefill(st, s, torch.tensor(ids[a:min(P, a + 2048)]))
 outs = [m.decode(st, [s], [t])[0].float().cpu() for t in ids[P:P + 120]]
 torch.save(torch.stack(outs).half(), os.environ["OUT"])
 print("saved", len(outs), "steps")
