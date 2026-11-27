@@ -2,7 +2,8 @@
 
   python -m inkling.server --port 5902 [--slots 4] [--pool-tokens 2000000] [--gpu-ctx 16384] [--graphs]
 
-Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions (stream or not).
+Endpoints: GET / (live status page), GET /stats (its JSON), GET /health, GET /v1/models,
+POST /v1/chat/completions (stream or not). Request lifecycle is logged to stdout (see inkling/monitor.py).
 One engine thread owns the GPUs. Each loop iteration: admit waiting requests into free slots (if the pool has
 room for prompt + max_tokens), run one prefill chunk for one prefilling request, then one batched decode step
 for every decoding request.
@@ -25,6 +26,7 @@ import torch  # noqa: E402
 from inkling.config import load_config  # noqa: E402
 from inkling.kv import HostKVPool, State  # noqa: E402
 from inkling.model import Model  # noqa: E402
+from inkling.monitor import PAGE, Monitor  # noqa: E402
 from inkling.tokenizer import Chat  # noqa: E402
 from inkling.weights import load_weights  # noqa: E402
 
@@ -194,6 +196,12 @@ class Request:
         self.t0 = time.time()
         self.t_first = None
         self.gen = None          # per-request torch.Generator when `seed` is given
+        self.rid = "req-" + uuid.uuid4().hex[:8]
+        self.client = "-"
+        self.t_admit = None
+        self.t_done = None
+        self.prefill_tps = None
+        self.decode_tps = None
 
 
 class Engine:
@@ -214,6 +222,7 @@ class Engine:
         self.reserved = {}
         self.gen = torch.Generator(device=self.w.head_device).manual_seed(0)
         self.stats = {"requests": 0, "tokens": 0}
+        self.mon = Monitor()
         threading.Thread(target=self.loop, daemon=True).start()
 
     # ---- admission ------------------------------------------------------------------------------------------
@@ -229,11 +238,13 @@ class Engine:
             free = self.pool.n_pages - sum(self.reserved.values())
             if r.cancelled:
                 r.out.put(("done", "cancelled"))
+                self.mon.finished(r, "cancelled")
                 continue
             if any(not b for b in self.st.busy) and need <= free:
                 r.slot = self.st.acquire()
                 self.reserved[r.slot] = need
                 self.active.append(r)
+                self.mon.admitted(r)
             else:
                 self.waiting.put(r)
 
@@ -241,6 +252,7 @@ class Engine:
         self.st.release(r.slot)
         self.reserved.pop(r.slot, None)
         self.active.remove(r)
+        self.mon.finished(r, reason)
         r.out.put(("done", reason))
 
     # ---- sampling on the GPU --------------------------------------------------------------------------------
@@ -285,12 +297,14 @@ class Engine:
             for r in [r for r in self.active if r.cancelled]:
                 self._finish(r, "cancelled")
             pre = [r for r in self.active if r.done_prefill < len(r.ids)]
-            if pre:
-                r = pre[0]
+            if pre:      # shortest remaining prefill first: a short prompt is not stuck behind a long one
+                r = min(pre, key=lambda q: len(q.ids) - q.done_prefill)
                 a, b = r.done_prefill, min(len(r.ids), r.done_prefill + self.a.chunk)
                 logits = self.model.prefill(self.st, r.slot, torch.tensor(r.ids[a:b], dtype=torch.long))
                 r.done_prefill = b
+                self.mon.prefill_chunk(b - a)
                 if b == len(r.ids):
+                    self.mon.prefill_done(r)
                     reason = self._emit(r, self._sample(logits[-1:], [r])[0])
                     if reason:
                         self._finish(r, reason)
@@ -303,25 +317,31 @@ class Engine:
                     if reason:
                         self._finish(r, reason)
                 self.stats["tokens"] += len(dec)
+                self.mon.decode_step(len(dec))
+            self.mon.tick(self)
 
     def submit(self, r):
         self.stats["requests"] += 1
+        self.mon.queued(r)
         self.waiting.put(r)
 
 
 ENGINE = None
 
 
-def warmup(e, lengths=(16, 40, 300)):
+def warmup(e, lengths=(16, 40, 300, 2048)):
     """Run tiny requests before reporting ready so torch.compile (flex) and graph capture happen here, not on
     the first user request. Two lengths are needed: the second recompile marks the shape dynamic."""
     t = time.time()
     for n in lengths:
         r = Request([e.chat.encode("hi")[0]] * n, 3, 0.0, 1.0, False)
+        r.rid, r.client = f"warmup-{n}", "startup"
         e.submit(r)
         while r.out.get()[0] != "done":
             pass
     e.stats.update(requests=0, tokens=0)
+    e.mon.done.clear()
+    e.mon.totals.update(requests=0, prompt_tokens=0, generated_tokens=0, errors=0)
     print(f"warmup {time.time() - t:.0f}s", flush=True)
 
 
@@ -332,6 +352,8 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _err(self, code, msg, typ="invalid_request_error", param=None):
+        if ENGINE is not None and code >= 400 and code != 404:
+            ENGINE.mon.error(self.client_address[0], f"{code} {msg}")
         return self._json(code, {"error": {"message": msg, "type": typ, "param": param, "code": None}})
 
     def _json(self, code, obj):
@@ -342,8 +364,21 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _html(self, body):
+        body = body.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
-        if self.path == "/health":
+        path = self.path.split("?")[0]
+        if path in ("/", "", "/index.html"):
+            return self._html(PAGE)
+        if path == "/stats":
+            return self._json(200, ENGINE.mon.snapshot(ENGINE))
+        if path == "/health":
             e = ENGINE
             self._json(200, {"status": "ok", "active": len(e.active), "waiting": e.waiting.qsize(),
                              "pool_free_tokens": (e.pool.n_pages - sum(e.reserved.values())) * e.pool.page,
@@ -404,13 +439,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(400, f"prompt of {len(ids)} tokens exceeds context {limit}",
                                  param="messages")
         r = Request(ids, max_tokens, temperature, top_p, bool(body.get("stream")))
+        r.client = self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[0].strip()
         if body.get("seed") is not None:
             r.gen = torch.Generator(device=e.w.head_device).manual_seed(int(body["seed"]))
         include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
         stopf = StopFilter(stop)
         e.submit(r)
         parser = OutputParser(e.chat)
-        cid = "chatcmpl-" + uuid.uuid4().hex[:16]
+        cid = "chatcmpl-" + r.rid[4:]
         created = int(time.time())
         if r.stream:
             self.send_response(200)
