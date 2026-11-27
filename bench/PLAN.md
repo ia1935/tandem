@@ -115,3 +115,13 @@ Drift across the 1024 bucket boundary (P=1980, 120 steps): floor KL 6.8e-5, buck
 | mbucket | **32.47** | **48.54** | **63.46** | 531 | 519 |
 | ctl-n (best-v4) | 29.60 | 42.32 | 53.41 | 531 | 519 |
 Accepted: c1 +10%, c2 +15%, c4 +19% (short context; no gain once the far segment fills the 16K mirror).
+
+### 02:50 serving latency fixes (found via the status page / timings)
+- Fused helpers gated by an explicit decode flag (was "<=16 rows", so short prompts hit compiled code and
+  recompiled: 10-30 s TTFT). FlexAttention compiled with dynamic shapes (INKLING_FLEX_DYNAMIC=1): new prompt
+  lengths no longer recompile (was 1-10 s). A/B: prefill 2K 533 -> 564, 16K 519 -> 513, decode unchanged.
+- Through llama-swap after: TTFT 0.25-0.55 s for 14-32 token prompts, decode 31.6-31.9 tok/s single stream.
+- bench longdecode now warms 4 steps before timing (captures were inside the 24 timed steps).
+Single-stream decode by context (steady state): 300: 32.5 | 8K: 30.9 | 16K: 29.6 | 32K: 5.9 | 64K: 4.4 tok/s.
+Past ~17K the far segment leaves the GPU mirror: decode drops to eager + CPU host attention (~12 ms at 32K,
+but the eager step alone is ~136 ms vs 34 ms graphed). Next: split graphs around the host-attention call.
