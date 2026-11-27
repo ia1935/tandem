@@ -66,3 +66,16 @@ Next decode gap (arithmetic): experts are 1.84 GB/token through a GEMV measured 
 | flex-grouped | OOM (cuda:1, unfused grouped MoE intermediates) | | | | |
 GEMV accepted: c1 +3%, c2 +6%, c4 +7% (noise <0.2%). Flex accepted: prefill 2K +22%, 16K +38%, decode unchanged.
 Grouped MoE: fused act epilogue + atomic scatter in w2 (no [R,2F] / [R,H] intermediates); re-queued.
+
+### 00:10 far-segment flex, grouped prefill MoE, stacked projections (configs best-v2/far/far-grouped/far-stack)
+| run | c1 | c2 | c4 | prefill 2K | prefill 16K | peak GiB |
+|---|---:|---:|---:|---:|---:|---|
+| ctl-g (best-v2) | 19.77 | 27.30 | 34.83 | 492 | 447 | 11.14, 10.80 |
+| far | 19.77 | 27.23 | 34.84 | 492 | 472 | 10.96, 10.62 |
+| ctl-h (best-v2) | 19.77 | 27.21 | 34.83 | 492 | 447 | 11.14, 10.80 |
+| grouped (+far) | 19.77 | 27.22 | 34.75 | **532** | **518** | 10.96, 10.62 |
+| far-2 | 19.79 | 27.25 | 34.87 | 492 | 481 | 10.96, 10.62 |
+| stack (+far) | **20.05** | **27.85** | **35.24** | 492 | 481 | 10.98, 10.64 |
+| far-3 | 19.79 | 27.24 | 34.86 | 492 | 481 | 10.96, 10.62 |
+far: prefill 16K +6-8%, -180 MiB peak (no fp32 logits blocks). grouped: prefill +8%. stack: decode +1-2%.
+All accepted -> best-v3 (far + grouped + stack). Earlier grouped OOM was the far-segment logits transient.
