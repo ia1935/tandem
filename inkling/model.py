@@ -17,16 +17,39 @@ BF = torch.bfloat16
 F32 = torch.float32
 
 
+def fused(f):
+    """torch.compile the tensor-only helper when INKLING_COMPILE=1 (decided at first call, so bench/serve env
+    applies). Fixed shapes per call site; helpers are shared by all visits, so each compiles a few times."""
+    state = {}
+
+    def call(*a, **k):
+        if "fn" not in state:
+            if os.environ.get("INKLING_COMPILE", "0") == "1":
+                import torch._dynamo
+                torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 256)
+                torch._dynamo.config.accumulated_cache_size_limit = max(
+                    torch._dynamo.config.accumulated_cache_size_limit, 4096)
+                state["fn"] = torch.compile(f, dynamic=False)
+            else:
+                state["fn"] = f
+        return state["fn"](*a, **k)
+    call.__wrapped__ = f
+    call.__name__ = f.__name__
+    return call
+
+
 def rms0(x, eps=1e-6):
     xf = x.float()
     return xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps)
 
 
+@fused
 def rmsnorm(x, w, eps):
     """weight * normalized, returned in x's dtype (bf16 in -> bf16, fp32 in -> fp32)."""
     return (w * rms0(x, eps).to(F32)).to(x.dtype) if x.dtype == BF else (w.float() * rms0(x, eps))
 
 
+@fused
 def l2clip(x, t):
     xf = x.float()
     n = torch.linalg.vector_norm(xf, dim=-1, keepdim=True)
@@ -37,6 +60,7 @@ def softcap(x, c):
     return torch.tanh(x / c) * c
 
 
+@fused
 def depth_attn(blocks, x, queries):
     """blocks: list of [T,H]; x [T,H]; queries fp32 [nq,H] -> [T,nq,H] fp32."""
     S = torch.stack([b.float() for b in blocks] + [x.float()], dim=1)    # [T,n,H]
@@ -46,6 +70,7 @@ def depth_attn(blocks, x, queries):
     return torch.einsum("tqn,tnh->tqh", a, S)
 
 
+@fused
 def static_conv(x, w, tail):
     """Causal depthwise conv, tap 3 = current token. x [T,C] bf16, w [C,4] fp32, tail [C,3] fp32 (updated)."""
     xf = x.float()
@@ -56,6 +81,7 @@ def static_conv(x, w, tail):
     return ((out + xf) / math.sqrt(5)).to(BF)
 
 
+@fused
 def dynamic_conv(x, dyn_in, w_proj, static_w, tail, n_heads):
     """Global K/V conv: taps = static[lag] + per-token projection, lag 0 = current. x [T,C] bf16."""
     T, C = x.shape
@@ -71,6 +97,7 @@ def dynamic_conv(x, dyn_in, w_proj, static_w, tail, n_heads):
     return ((out + xf) / math.sqrt(2 * K + 1)).to(BF)
 
 
+@fused
 def static_conv_rows(x, w, tails, idx):
     """One token per row, each row its own slot: x [B,C] bf16, tails [S,C,3] (rows idx updated)."""
     xf = x.float()
@@ -80,6 +107,7 @@ def static_conv_rows(x, w, tails, idx):
     return ((out + xf) / math.sqrt(5)).to(BF)
 
 
+@fused
 def dynamic_conv_rows(x, dyn_in, w_proj, static_w, tails, idx, n_heads):
     B, C = x.shape
     K = static_w.shape[0]
@@ -122,12 +150,64 @@ class Batch:
 
 
 def message_gate(t, pre, h, m):
+    return _mgate(h, m, t[pre + "down_weight"], t[pre + "forget_weight"], t[pre + "gain_weight"])
+
+
+@fused
+def _mgate(h, m, down, forget, gain):
     hf, mf = h.float(), m.float()
     z = torch.cat([rms0(hf), rms0(mf)], dim=-1).to(BF)
-    d = (z @ t[pre + "down_weight"].t()).float()
-    f = torch.tanh(d @ t[pre + "forget_weight"].t())
-    g = torch.tanh(d @ t[pre + "gain_weight"].t())
+    d = (z @ down.t()).float()
+    f = torch.tanh(d @ forget.t())
+    g = torch.tanh(d @ gain.t())
     return (1 - f) * hf + g * mf
+
+
+@fused
+def moe_route(u, gate_w, gate_b, k: int, scale: float):
+    s = torch.sigmoid(u.float() @ gate_w.t())
+    idx = torch.topk(s + gate_b, k, dim=-1, sorted=False).indices
+    wts = s.gather(1, idx)
+    return idx, wts / (wts.sum(-1, keepdim=True) + 1e-20) * scale
+
+
+@fused
+def moe_act(gu, gcap: float, ucap: float):
+    gu = gu.to(BF)
+    g, up = gu[:, 0::2].float(), gu[:, 1::2].float()
+    return (softcap(g, gcap) * torch.sigmoid(g) * softcap(up, ucap)).to(BF)
+
+
+@fused
+def moe_combine(o, tok, wts, T: int, H: int):
+    out = torch.zeros(T, H, dtype=F32, device=o.device)
+    out.index_add_(0, tok, o.to(BF).float() * wts.flatten()[:, None])
+    return out.to(BF)
+
+
+@fused
+def q_prep(q, qs, rel, rs, T: int, nh: int, hd: int, dr: int, qclip: float, rclip: float, tau):
+    q = l2clip.__wrapped__(q.reshape(T, nh, hd).float() * qs.float(), qclip).to(BF)
+    rel = l2clip.__wrapped__(rel.reshape(T, nh, dr).float() * rs.float(), rclip).to(BF)
+    if tau is not None:
+        q = (q.float() * tau).to(BF)
+        rel = (rel.float() * tau).to(BF)
+    return q, rel
+
+
+@fused
+def kv_post(k, v, T: int, nkv: int, hd: int, clip: float, eps: float):
+    return l2clip.__wrapped__(k.view(T, nkv, hd), clip).to(BF), rms0(v.view(T, nkv, hd), eps).to(BF)
+
+
+@fused
+def attn_out(o, gate_x, wo, T: int, D: int):
+    return (o.reshape(T, D).float() * torch.sigmoid(gate_x.float())).to(BF) @ wo.t()
+
+
+@fused
+def resid_add(r, z):
+    return (r + z.float()).to(BF)
 
 
 class Model:
@@ -140,24 +220,23 @@ class Model:
         cfg, lw = self.cfg, self.w.layers[L]
         t = lw.t
         T = u.shape[0]
+        if T <= 16 and u.is_cuda:
+            idx, wts = moe_route(u, t["mlp.gate.weight"], t["mlp.gate.bias"], cfg.top_k, cfg.route_scale)
+            # decode / small batches: fused stored-format GEMV per (token, expert) pair
+            from .kernels import moe_gemv
+            e_idx = idx.flatten().to(torch.int32)
+            tok = torch.arange(T, device=u.device, dtype=torch.int32).repeat_interleave(cfg.top_k)
+            gu = moe_gemv(lw.w13, u.contiguous(), tok, e_idx)                         # [P, 2F] fp32
+            act = moe_act(gu, cfg.gate_cap, cfg.up_cap).contiguous()
+            pairs = torch.arange(e_idx.shape[0], device=u.device, dtype=torch.int32)
+            o = moe_gemv(lw.w2, act, pairs, e_idx)                                    # [P, H] fp32
+            return moe_combine(o, tok.long(), wts, T, cfg.hidden)
         logits = u.float() @ t["mlp.gate.weight"].t()
         s = torch.sigmoid(logits)
         idx = torch.topk(s + t["mlp.gate.bias"], cfg.top_k, dim=-1, sorted=False).indices
         wts = s.gather(1, idx)
         wts = wts / (wts.sum(-1, keepdim=True) + 1e-20) * cfg.route_scale
         out = torch.zeros(T, cfg.hidden, dtype=F32, device=u.device)
-        if T <= 16 and u.is_cuda:
-            # decode / small batches: fused stored-format GEMV per (token, expert) pair
-            from .kernels import moe_gemv
-            e_idx = idx.flatten().to(torch.int32)
-            tok = torch.arange(T, device=u.device, dtype=torch.int32).repeat_interleave(cfg.top_k)
-            gu = moe_gemv(lw.w13, u.contiguous(), tok, e_idx).to(BF)                 # [P, 2F]
-            g, up = gu[:, 0::2].float(), gu[:, 1::2].float()
-            act = (softcap(g, cfg.gate_cap) * torch.sigmoid(g) * softcap(up, cfg.up_cap)).to(BF)
-            pairs = torch.arange(e_idx.shape[0], device=u.device, dtype=torch.int32)
-            o = moe_gemv(lw.w2, act.contiguous(), pairs, e_idx).to(BF)               # [P, H]
-            out.index_add_(0, tok.long(), o.float() * wts.flatten()[:, None])
-            return out.to(BF)
         if u.is_cuda and os.environ.get("INKLING_MOE_PREFILL", "loop") == "grouped":
             return self._moe_grouped(lw, u, idx, wts)
         flat = idx.flatten()
@@ -236,12 +315,9 @@ class Model:
             else:
                 k = hk @ t["attn.wk_dv.weight"].t()
                 v = hv @ t["attn.wv_dv.weight"].t()
-        q = l2clip(q.reshape(T, nh, hd).float() * t["attn.q_l2_clip.scale"].float(), cfg.qk_clip).to(BF)
-        rel = l2clip(rel.reshape(T, nh, cfg.d_rel).float() * t["attn.rel_l2_clip.scale"].float(), cfg.rel_clip).to(BF)
-        if visit.is_global:
-            tau = cfg.tau(pos)[:, None, None]
-            q = (q.float() * tau).to(BF)
-            rel = (rel.float() * tau).to(BF)
+        tau = cfg.tau(pos)[:, None, None] if visit.is_global else None
+        q, rel = q_prep(q, t["attn.q_l2_clip.scale"], rel, t["attn.rel_l2_clip.scale"], T, nh, hd, cfg.d_rel,
+                        cfg.qk_clip, cfg.rel_clip, tau)
         rel_logits = rel @ t["attn.rel_logits_proj.proj"]                     # [T, nh, ext] bf16
         k, v = k.contiguous(), v.contiguous()
         tails = st.tails[visit.index]
@@ -257,8 +333,7 @@ class Model:
         else:
             k = self._conv(batch, k, t["attn.k_sconv.weight"], tails["k"])
             v = self._conv(batch, v, t["attn.v_sconv.weight"], tails["v"])
-        k = l2clip(k.view(T, nkv, hd), cfg.qk_clip).to(BF)
-        v = rms0(v.view(T, nkv, hd), cfg.eps).to(BF)
+        k, v = kv_post(k, v, T, nkv, hd, cfg.qk_clip, cfg.eps)
         if batch.decode:
             outs = [attend_decode(cfg, st, s, visit, q[i], k[i], v[i], rel_logits[i], sink[i], pos[i],
                                   None if batch.graph else st.pos[s])[None]
@@ -267,9 +342,7 @@ class Model:
             outs = [attend(cfg, st, s, visit, q[a:b], k[a:b], v[a:b], rel_logits[a:b], sink[a:b], p0)
                     for s, a, b, p0 in batch.groups]
         o = outs[0] if len(outs) == 1 else torch.cat(outs, 0)                  # [T, nh, hd] bf16
-        gate = torch.sigmoid(gate_x.float())
-        o = (o.reshape(T, nh * hd).float() * gate).to(BF)
-        return o @ t["attn.wo_ud.weight"].t()
+        return attn_out(o, gate_x, t["attn.wo_ud.weight"], T, nh * hd)
 
     def visit(self, st, batch, v, x, B, messages):
         cfg, t = self.cfg, self.w.layers[v.layer].t
@@ -313,7 +386,7 @@ class Model:
         u = rmsnorm(u, t["mlp_norm.weight"], cfg.eps).to(BF)
         z = self.moe(L, u)
         z = self._conv(batch, z, t["mlp_sconv.weight"], st.tails[v.index]["pm"])
-        return (r + z.float()).to(BF)
+        return resid_add(r, z)
 
     # ---- full forward ----------------------------------------------------------------------------
     @torch.no_grad()
