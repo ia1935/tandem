@@ -131,12 +131,14 @@ def main():
             sync()
             res[m + "_prefill"] = round(n / (time.perf_counter() - t), 1)
             tok = int(lg[-1].argmax())
-            sync()
-            t = time.perf_counter()
-            for _ in range(24):
+            for _ in range(4):        # first steps capture graphs for the new (slots, mirror bucket) key
                 tok = int(model.decode(st, [s], [tok])[0].argmax())
             sync()
-            res[m] = round(24 / (time.perf_counter() - t), 2)
+            t = time.perf_counter()
+            for _ in range(32):
+                tok = int(model.decode(st, [s], [tok])[0].argmax())
+            sync()
+            res[m] = round(32 / (time.perf_counter() - t), 2)
             st.release(s)
     res["peak_gib"] = [round(torch.cuda.max_memory_allocated(d) / 2**30, 2) for d in devs]
     dep = os.path.join(HERE, "..", ".deployed")
