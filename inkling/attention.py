@@ -56,7 +56,7 @@ def far_flex(q, K, V, scale, state, T):
         n_t = torch.tensor(n, device=q.device)
         bm = create_block_mask(lambda b, h, qi, kv: kv < n_t, 1, None, T, FAR_KB, device=q.device)
         o, lse = flex(qh, Kb[None].to(qh.dtype), Vb[None].to(qh.dtype), block_mask=bm, enable_gqa=True,
-                      return_lse=True, scale=scale)
+                      return_lse=True, scale=scale, kernel_options=kernel_options("far"))
         o = o[0].float().reshape(nkv, R, hd)
         lse = lse[0].float().reshape(nkv, R)
         state = merge(state, (lse, torch.ones_like(lse), o))
@@ -124,6 +124,15 @@ def near_bias(rel_g, q_pos, k_pos, window, is_global):
 _FLEX = {}
 
 
+def kernel_options(kind):
+    """INKLING_FLEX_NEAR / INKLING_FLEX_FAR = "BLOCK_M=64,BLOCK_N=32,num_warps=4,num_stages=2" (empty = defaults)."""
+    key = "opts_" + kind
+    if key not in _FLEX:
+        spec = os.environ.get("INKLING_FLEX_" + kind.upper(), "")
+        _FLEX[key] = {k: int(v) for k, v in (kv.split("=") for kv in spec.split(",") if kv)} or None
+    return _FLEX[key]
+
+
 def _flex():
     if "fn" not in _FLEX:
         import torch._dynamo
@@ -164,7 +173,7 @@ def near_flex(q, Kn, Vn, rel, sink, pos0, near_start, window, is_global):
 
     bm = create_block_mask(mask_mod, 1, None, T, S + 1, device=dev)
     o, lse = flex(q.transpose(0, 1)[None], K, V, score_mod=score_mod, block_mask=bm, enable_gqa=True,
-                  return_lse=True, scale=hd ** -0.5)
+                  return_lse=True, scale=hd ** -0.5, kernel_options=kernel_options("near"))
     o = o[0].float().view(nkv, rep, T, hd).reshape(nkv, rep * T, hd)
     lse = lse[0].float().view(nkv, rep * T)
     return lse, torch.ones_like(lse), o
