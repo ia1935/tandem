@@ -79,3 +79,18 @@ Grouped MoE: fused act epilogue + atomic scatter in w2 (no [R,2F] / [R,H] interm
 | far-3 | 19.79 | 27.24 | 34.86 | 492 | 481 | 10.96, 10.62 |
 far: prefill 16K +6-8%, -180 MiB peak (no fp32 logits blocks). grouped: prefill +8%. stack: decode +1-2%.
 All accepted -> best-v3 (far + grouped + stack). Earlier grouped OOM was the far-segment logits transient.
+
+### 01:51 fused decode helpers (torch.compile, INKLING_COMPILE) — single-stream decode focus
+Profile (CTX 300, B=1, graphs): 49.6 ms/step, 13.9K kernels/step, ~19 ms of elementwise/cast/reduce glue;
+experts GEMV 15 ms (122 GB/s), dense cuBLAS 17 ms. Same step at 15K ctx (attention is not the cost).
+Fused: router, SwiGLU-capped act, combine, q/k/v prep, gates, convs, depth attention, residual (decode-sized
+calls only; prefill stays eager). Drift (teacher-forced, 120 steps): eager vs eager KL 2.0e-3 / top-1 98.3%;
+compile vs eager KL 2.5e-3 / top-1 99.2% -> within noise. Parity PASS both ways.
+| run | c1 | c2 | c4 | prefill 2K | prefill 16K |
+|---|---:|---:|---:|---:|---:|
+| ctl-i (best-v3) | 20.06 | 27.79 | 35.12 | 533 | 519 |
+| compile | **24.28** | **32.56** | **38.52** | 506 | 520 |
+| ctl-j (best-v3) | 20.06 | 27.80 | 35.19 | 533 | 519 |
+Accepted (c1 +21%, c2 +17%, c4 +10%). Profile after: 41.1 ms/step, 7.5K kernels. First c2/c4 sample includes
+a one-time compile per batch size -> server warm-up now runs 2..4 concurrent requests. prefill2k -5% is 2
+samples; recheck. Next: dense cuBLAS GEMV/GEMM 17 ms (2.6 GB -> 8 ms at 330 GB/s), experts GEMV 15 ms.

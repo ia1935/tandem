@@ -330,15 +330,27 @@ ENGINE = None
 
 
 def warmup(e, lengths=(16, 40, 300, 2048)):
-    """Run tiny requests before reporting ready so torch.compile (flex) and graph capture happen here, not on
-    the first user request. Two lengths are needed: the second recompile marks the shape dynamic."""
+    """Run tiny requests before reporting ready so torch.compile (flex, fused decode helpers) and graph capture
+    happen here, not on the first user request. Two prompt lengths are needed (the second recompile marks the
+    shape dynamic), then 2..slots concurrent requests compile each decode batch size."""
     t = time.time()
+    tok = e.chat.encode("hi")[0]
+
+    def run(batch):
+        for r in batch:
+            e.submit(r)
+        for r in batch:
+            while r.out.get()[0] != "done":
+                pass
     for n in lengths:
-        r = Request([e.chat.encode("hi")[0]] * n, 3, 0.0, 1.0, False)
+        r = Request([tok] * n, 3, 0.0, 1.0, False)
         r.rid, r.client = f"warmup-{n}", "startup"
-        e.submit(r)
-        while r.out.get()[0] != "done":
-            pass
+        run([r])
+    for k in range(2, e.a.slots + 1):       # concurrent decode: compile/capture each batch size once
+        batch = [Request([tok] * 16, 8, 0.0, 1.0, False) for _ in range(k)]
+        for i, r in enumerate(batch):
+            r.rid, r.client = f"warmup-b{k}.{i}", "startup"
+        run(batch)
     e.stats.update(requests=0, tokens=0)
     e.mon.done.clear()
     e.mon.totals.update(requests=0, prompt_tokens=0, generated_tokens=0, errors=0)
