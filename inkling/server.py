@@ -105,10 +105,16 @@ def timings(r, n_prompt):
     tf = r.t_first or now
     pm, gm = max(1e-6, (tf - r.t0) * 1e3), max(1e-6, (now - tf) * 1e3)
     gen = max(0, r.generated - 1)            # first token is produced by the prefill step
-    return {"cache_n": 0, "prompt_n": n_prompt, "prompt_ms": round(pm, 1),
-            "prompt_per_second": round(n_prompt / pm * 1e3, 2),
+    n_new = n_prompt - r.cached
+    return {"cache_n": r.cached, "prompt_n": n_new, "prompt_ms": round(pm, 1),
+            "prompt_per_second": round(n_new / pm * 1e3, 2),
             "predicted_n": r.generated, "predicted_ms": round(gm, 1),
             "predicted_per_second": round(gen / gm * 1e3, 2) if gen else 0.0}
+
+
+def usage(r, n_prompt):
+    return {"prompt_tokens": n_prompt, "completion_tokens": r.generated, "total_tokens": n_prompt + r.generated,
+            "prompt_tokens_details": {"cached_tokens": r.cached}}
 
 
 class BadRequest(Exception):
@@ -206,6 +212,9 @@ class Request:
         self.t_done = None
         self.prefill_tps = None
         self.decode_tps = None
+        self.gen_ids = []        # sampled tokens (the last one is never fed back)
+        self.cached = 0          # prompt tokens reused from a parked slot
+        self.snap = False        # slot state saved at the end of the prompt (State.snapshot)
 
 
 class Engine:
@@ -224,6 +233,7 @@ class Engine:
         self.waiting = queue.Queue()
         self.active = []
         self.reserved = {}
+        self.parked = {}         # slot -> {"live": ids its state holds, "snap": prompt ids of its snapshot, "t": time}
         self.gen = torch.Generator(device=self.w.head_device).manual_seed(0)
         self.stats = {"requests": 0, "tokens": 0}
         self.mon = Monitor()
@@ -233,29 +243,79 @@ class Engine:
     def _pages(self, n):
         return (n + self.pool.page - 1) // self.pool.page
 
+    # Prefix reuse: a finished request's slot is parked with its state instead of released. A new prompt that
+    # starts with what the slot holds (prompt + generated tokens) continues from there; one that starts with the
+    # parked prompt (the usual multi-turn / agent case: history re-sent without the reasoning) gets the snapshot
+    # taken at the end of that prompt. Parked slots are evicted LRU when a slot or pool pages are needed.
+    def _match(self, ids):
+        """-> (slot, position, use_snapshot) of the longest reusable parked prefix of ids, or None."""
+        best = None
+        for s, p in self.parked.items():
+            for pre, snap in ((p["live"], False), (p["snap"], True)):
+                n = len(pre) if pre else 0
+                if (n >= self.a.min_reuse and n < len(ids) and (best is None or n > best[1])
+                        and ids[:n] == pre):
+                    best = (s, n, snap)
+        return best
+
+    def _evict(self, keep=None):
+        cands = [s for s in self.parked if s != keep]
+        if not cands:
+            return False
+        s = min(cands, key=lambda q: self.parked[q]["t"])
+        del self.parked[s]
+        self.st.release(s)
+        return True
+
     def _admit(self):
         pend = []
         while not self.waiting.empty():
             pend.append(self.waiting.get())
         for r in pend:
-            need = self._pages(len(r.ids) + r.max_tokens)
-            free = self.pool.n_pages - sum(self.reserved.values())
             if r.cancelled:
                 r.out.put(("done", "cancelled"))
                 self.mon.finished(r, "cancelled")
                 continue
-            if any(not b for b in self.st.busy) and need <= free:
-                r.slot = self.st.acquire()
-                self.reserved[r.slot] = need
-                self.active.append(r)
-                self.mon.admitted(r)
-            else:
+            need = self._pages(len(r.ids) + r.max_tokens)
+            hit = self._match(r.ids) if self.a.min_reuse > 0 else None
+            keep = hit[0] if hit else None
+            if keep is not None:
+                need = max(need, len(self.st.pages[keep]))
+            parked_pages = lambda: sum(len(self.st.pages[q]) for q in self.parked if q != keep)  # noqa: E731
+            while need > self.pool.n_pages - sum(self.reserved.values()) - parked_pages() and self._evict(keep):
+                pass
+            if keep is None:
+                while all(self.st.busy) and self._evict():
+                    pass
+            fits = need <= self.pool.n_pages - sum(self.reserved.values()) - parked_pages()
+            if not fits or (keep is None and all(self.st.busy)):
                 self.waiting.put(r)
+                continue
+            if keep is not None:
+                s, n, snap = hit
+                del self.parked[s]
+                if snap:
+                    self.st.restore(s, n)
+                else:
+                    self.st.pos[s] = n
+                r.slot, r.done_prefill, r.cached = s, n, n
+                self.mon.log(f"[{r.rid}] reuse   {n} of {len(r.ids)} prompt tokens from slot {s}"
+                             f" ({'snapshot' if snap else 'live'})")
+            else:
+                r.slot = self.st.acquire()
+            self.reserved[r.slot] = need
+            self.active.append(r)
+            self.mon.admitted(r)
 
     def _finish(self, r, reason):
-        self.st.release(r.slot)
-        self.reserved.pop(r.slot, None)
+        s = r.slot
+        self.reserved.pop(s, None)
         self.active.remove(r)
+        live = r.ids[:r.done_prefill] + (r.gen_ids[:-1] if r.done_prefill == len(r.ids) else [])
+        if self.a.min_reuse > 0 and reason in ("stop", "length", "cancelled") and self.st.pos[s] == len(live):
+            self.parked[s] = {"live": live, "snap": r.ids if r.snap else None, "t": time.time()}
+        else:
+            self.st.release(s)
         self.mon.finished(r, reason)
         r.out.put(("done", reason))
 
@@ -284,6 +344,7 @@ class Engine:
             r.t_first = time.time()
         r.generated += 1
         r.last = tok
+        r.gen_ids.append(tok)
         r.out.put(("tok", tok))
         if tok in self.chat.end_ids:
             return "stop"
@@ -337,7 +398,7 @@ class Engine:
                         raise
                     r.chunk_cap = max(256, chunk // 2)
                     self.st.reset(r.slot)
-                    r.done_prefill = 0
+                    r.done_prefill = r.cached = 0
                     self.mon.log(f"[{r.rid}] prefill OOM at chunk {chunk}: restarting prompt with chunk {r.chunk_cap}")
                     continue
                 r.done_prefill = b
@@ -347,6 +408,9 @@ class Engine:
                     debt += (time.time() - t_chunk) * share / (1 - share)
                 self.mon.prefill_chunk(b - a, t_chunk)
                 if b == len(r.ids):
+                    if self.a.min_reuse > 0 and len(r.ids) >= self.a.min_reuse:
+                        self.st.snapshot(r.slot)
+                        r.snap = True
                     self.mon.prefill_done(r)
                     reason = self._emit(r, self._sample(logits[-1:], [r])[0])
                     if reason:
@@ -391,6 +455,12 @@ def warmup(e, lengths=(16, 40, 300, 2048)):
         r = Request([tok] * n, 3, 0.0, 1.0, False)
         r.rid, r.client = f"warmup-{n}", "startup"
         run([r])
+    if e.a.min_reuse > 0:   # a chunk past the window (far segment) and a short continuation of a parked prompt
+        n = 2048 + 700
+        for m in (n, n + 20):
+            r = Request([tok] * m, 3, 0.0, 1.0, False)
+            r.rid, r.client = f"warmup-{m}", "startup"
+            run([r])
     for k in range(2, e.a.slots + 1):       # concurrent decode: compile/capture each batch size once
         batch = [Request([tok] * 16, 8, 0.0, 1.0, False) for _ in range(k)]
         for i, r in enumerate(batch):
@@ -545,8 +615,7 @@ class Handler(BaseHTTPRequestHandler):
                         if include_usage:
                             u = chunk({})
                             u["choices"] = []
-                            u["usage"] = {"prompt_tokens": len(ids), "completion_tokens": r.generated,
-                                          "total_tokens": len(ids) + r.generated}
+                            u["usage"] = usage(r, len(ids))
                             send(u)
                         send("[DONE]")
                         self.wfile.write(b"0\r\n\r\n")
@@ -601,8 +670,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"id": cid, "object": "chat.completion", "created": created, "model": model_name,
                          "system_fingerprint": None,
                          "choices": [{"index": 0, "message": msg, "logprobs": None, "finish_reason": fin}],
-                         "usage": {"prompt_tokens": len(ids), "completion_tokens": r.generated,
-                                   "total_tokens": len(ids) + r.generated},
+                         "usage": usage(r, len(ids)),
                          "timings": timings(r, len(ids))})
 
 
@@ -626,6 +694,8 @@ def main():
     ap.add_argument("--devs", default="1,0")
     ap.add_argument("--split", type=int, default=13)
     ap.add_argument("--threads", type=int, default=6)
+    ap.add_argument("--min-reuse", type=int, default=512,
+                    help="shortest parked prefix worth reusing (and prompt length that gets a snapshot); 0 = off")
     a = ap.parse_args()
     t0 = time.time()
     ENGINE = Engine(a)

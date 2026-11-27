@@ -155,6 +155,7 @@ class Monitor:
                 "rates": {"prefill_tps": round(p, 1), "decode_tps": round(d, 1), "window_s": WINDOW},
                 "pool": {"pages": engine.pool.n_pages, "reserved_pages": reserved, "page_tokens": engine.pool.page,
                          "free_tokens": (engine.pool.n_pages - reserved) * engine.pool.page},
-                "slots_busy": sum(bool(b) for b in engine.st.busy), "waiting": engine.waiting.qsize(),
+                "slots_busy": sum(bool(b) for b in engine.st.busy) - len(engine.parked),
+                "slots_parked": len(engine.parked), "waiting": engine.waiting.qsize(),
                 "gpus": gpus, "ram_gib": mem, "totals": totals, "active": active, "recent": done, "logs": logs}
 

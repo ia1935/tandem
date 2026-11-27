@@ -137,6 +137,8 @@ class Batch:
         self.slots, self.pos0s, self.counts = slots, pos0s, counts
         self.st, self.decode, self.graph = st, decode, graph
         self.single = len(slots) == 1
+        # INKLING_ROWS_CONV=1: one-slot decode takes the per-row conv helpers too (elementwise, fused)
+        self.seq = self.single and not (decode and os.environ.get("INKLING_ROWS_CONV", "0") == "1")
         self.groups, r = [], 0
         for s, p, n in zip(slots, pos0s, counts):
             self.groups.append((s, r, r + n, p))
@@ -292,7 +294,7 @@ class Model:
         return out.to(BF)
 
     def _conv(self, batch, x, w, tails):
-        if batch.single:
+        if batch.seq:
             return static_conv(x, w, tails[batch.slots[0]])
         return static_conv_rows(x, w, tails, batch.on(x.device)[1])
 
@@ -332,7 +334,7 @@ class Model:
         tails = st.tails[visit.index]
         if visit.is_global:
             kp, vp = "attn.k_sconv.", "attn.v_sconv."
-            if batch.single:
+            if batch.seq:
                 s0 = batch.slots[0]
                 k = dynamic_conv(k, dw_k, None, t[kp + "static_w"], tails["k"][s0], nkv)
                 v = dynamic_conv(v, dw_v, None, t[vp + "static_w"], tails["v"][s0], nkv)

@@ -100,6 +100,7 @@ class State:
         self.pos_host = torch.zeros(n_slots, dtype=torch.long, pin_memory=pin)
         self.page_tab = torch.zeros(n_slots, max(1, pool.n_pages), dtype=torch.long, pin_memory=pin)
         self.host_bufs = {}
+        self.snaps = {}          # slot -> pinned host copy of its ring + conv tails (prefix reuse)
         self.tails, self.ring, self.mirror, self.gidx, self.stage = {}, {}, {}, {}, {}
         S, H, nkv, hd, W = n_slots, cfg.hidden, cfg.n_kv, cfg.head_dim, cfg.window
         devs = sorted({weights.layers[v.layer].device for v in cfg.visits} | {weights.head_device}, key=str)
@@ -219,6 +220,30 @@ class State:
         for t in self.tails.values():
             for x in t.values():
                 x[s].zero_()
+
+    # ---- prefix reuse ----------------------------------------------------------------------------------------
+    def snapshot(self, s):
+        """Copy slot s's rings and conv tails to pinned host buffers. Mirror and host pages are append-only by
+        position, so with these the slot can later be put back at its current position (restore). The copies are
+        queued on each device's current stream (no sync): later kernels that overwrite the ring run after them."""
+        if s not in self.snaps:
+            pin = lambda t: torch.empty(t.shape[1:], dtype=t.dtype, pin_memory=True)  # noqa: E731
+            self.snaps[s] = {vi: ([pin(t) for t in self.ring[vi]], {n: pin(x) for n, x in self.tails[vi].items()})
+                             for vi in self.ring}
+        for vi, (rk, tl) in self.snaps[s].items():
+            for dst, src in zip(rk, self.ring[vi]):
+                dst.copy_(src[s], non_blocking=True)
+            for n, dst in tl.items():
+                dst.copy_(self.tails[vi][n][s], non_blocking=True)
+
+    def restore(self, s, pos):
+        """Put slot s back to the state saved by snapshot(s), taken at position `pos`."""
+        for vi, (rk, tl) in self.snaps[s].items():
+            for src, dst in zip(rk, self.ring[vi]):
+                dst[s].copy_(src, non_blocking=True)
+            for n, src in tl.items():
+                self.tails[vi][n][s].copy_(src, non_blocking=True)
+        self.pos[s] = pos
 
     def host_node(self, vi, s, nkv, rep, hd, scale):
         """Pinned (q, m, l, acc) buffers + C++ context for the graph host node of (visit, slot)."""
