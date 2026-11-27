@@ -198,6 +198,8 @@ class Request:
         self.t0 = time.time()
         self.t_first = None
         self.gen = None          # per-request torch.Generator when `seed` is given
+        self.chunk_cap = 1 << 30  # lowered after a prefill OOM
+        self.error = None
         self.rid = "req-" + uuid.uuid4().hex[:8]
         self.client = "-"
         self.t_admit = None
@@ -294,6 +296,18 @@ class Engine:
         """Prefill and decode share the GPUs: while any stream is decoding, prefill runs in smaller chunks and
         only when decode has had its share of time (--decode-share), so a long prompt arriving does not stall
         streams that are already generating."""
+        while True:
+            try:
+                self._loop()
+            except Exception:  # noqa: BLE001 - never let the engine thread die silently
+                import traceback
+                self.mon.error("engine", "loop crashed:\n" + traceback.format_exc())
+                for r in list(self.active):
+                    r.error = "engine error"
+                    self._finish(r, "error")
+                torch.cuda.empty_cache()
+
+    def _loop(self):
         share = min(max(self.a.decode_share, 0.05), 0.95)
         debt = 0.0          # decode seconds owed for prefill time spent while decoders were waiting
         while True:
@@ -310,10 +324,22 @@ class Engine:
             if pre and (not dec or debt <= 0):
                 # shortest remaining prefill first: a short prompt is not stuck behind a long one
                 r = min(pre, key=lambda q: len(q.ids) - q.done_prefill)
-                chunk = self.a.chunk if not dec else self.a.shared_chunk
+                chunk = min(self.a.chunk if not dec else self.a.shared_chunk, r.chunk_cap)
                 a, b = r.done_prefill, min(len(r.ids), r.done_prefill + chunk)
                 t_chunk = time.time()
-                logits = self.model.prefill(self.st, r.slot, torch.tensor(r.ids[a:b], dtype=torch.long))
+                try:
+                    logits = self.model.prefill(self.st, r.slot, torch.tensor(r.ids[a:b], dtype=torch.long))
+                except torch.OutOfMemoryError:
+                    # a failed chunk can leave ring/tails/KV partly written: restart this prompt from 0 with
+                    # half the chunk (rare; correct by construction)
+                    torch.cuda.empty_cache()
+                    if r.chunk_cap <= 256 and chunk <= 256:
+                        raise
+                    r.chunk_cap = max(256, chunk // 2)
+                    self.st.reset(r.slot)
+                    r.done_prefill = 0
+                    self.mon.log(f"[{r.rid}] prefill OOM at chunk {chunk}: restarting prompt with chunk {r.chunk_cap}")
+                    continue
                 r.done_prefill = b
                 if dec:
                     for d in self.devs:
@@ -502,6 +528,11 @@ class Handler(BaseHTTPRequestHandler):
                 stopped = False
                 while True:
                     kind, val = r.out.get()
+                    if kind == "done" and val == "error":
+                        send({"error": {"message": r.error or "engine error", "type": "server_error"}})
+                        send("[DONE]")
+                        self.wfile.write(b"0\r\n\r\n")
+                        break
                     if kind == "done":
                         rest = stopf.flush()
                         if rest:
@@ -558,6 +589,8 @@ class Handler(BaseHTTPRequestHandler):
                         break
                 elif field == "reasoning_content":
                     reasoning.append(d)
+        if reason == "error":
+            return self._err(500, r.error or "engine error", "server_error")
         content.append(stopf.flush())
         msg = {"role": "assistant", "content": "".join(content) or None, "refusal": None}
         if reasoning:

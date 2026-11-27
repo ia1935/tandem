@@ -212,6 +212,14 @@ class State:
                         self.pool.Ks[pg, gi, :, off] = Ks[i, s]
                         self.pool.Vs[pg, gi, :, off] = Vs[i, s]
 
+    def reset(self, s):
+        """Back to position 0 with zeroed conv tails, keeping the slot's pages. A failed prefill chunk can leave
+        ring, tails and KV partly written; re-prefilling from 0 after reset is correct by construction."""
+        self.pos[s] = 0
+        for t in self.tails.values():
+            for x in t.values():
+                x[s].zero_()
+
     def host_node(self, vi, s, nkv, rep, hd, scale):
         """Pinned (q, m, l, acc) buffers + C++ context for the graph host node of (visit, slot)."""
         key = (vi, s)

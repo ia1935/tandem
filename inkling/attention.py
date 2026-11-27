@@ -146,7 +146,7 @@ def near_flex(q, Kn, Vn, rel, sink, pos0, near_start, window, is_global):
     zero = torch.zeros(nkv, 1, hd, dtype=Kn.dtype, device=dev)      # sink key/value at index S
     K = torch.cat([Kn, zero], 1)[None]
     V = torch.cat([Vn, zero], 1)[None]
-    relh = rel.permute(1, 0, 2).float().contiguous()                 # [nh, T, ext]
+    relh = rel.permute(1, 0, 2).contiguous()                         # [nh, T, ext] bf16 (exact; upcast in-kernel)
     sinkh = sink.t().float().contiguous()                            # [nh, T]
     # tensors, not Python ints, so a new chunk position does not trigger a recompile
     off = torch.tensor(pos0 - near_start, device=dev)                # q_idx -> key index of the same position
