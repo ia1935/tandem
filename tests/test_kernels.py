@@ -34,21 +34,22 @@ def main():
             same = torch.equal(got, ref)
             x = torch.randn(2, m.cols, device=dev).to(torch.bfloat16)
             xi = torch.tensor([0, 1, 0, 1], device=dev, dtype=torch.int32)
-            y = kernels.moe_gemv(m, x, xi, ids.to(torch.int32))
             yr = torch.einsum("prk,pk->pr", ref.float(), x[xi.long()].float())
-            rel = ((y - yr).abs().max() / yr.abs().max()).item()
-            torch.cuda.synchronize()
             import time
             big = torch.arange(8, device=dev, dtype=torch.int32)
-            t0 = time.time()
-            for _ in range(50):
-                kernels.moe_gemv(m, x[:1], torch.zeros(8, device=dev, dtype=torch.int32), big)
-            torch.cuda.synchronize()
-            dt = (time.time() - t0) / 50
             gb = 8 * (m.codes[0].numel() + m.scale[0].numel()) / 1e9
-            print(f"L{L} {w} {'nvfp4' if m.nvfp4 else 'mxfp8'}: dequant bit-identical={same} gemv rel err={rel:.1e}"
-                  f"  8-expert gemv {dt * 1e3:.3f} ms ({gb / dt:.0f} GB/s)")
-            ok &= same and rel < 1e-3
+            for bits in (1, 2):
+                y = kernels.moe_gemv(m, x, xi, ids.to(torch.int32), bits=bits)
+                rel = ((y - yr).abs().max() / yr.abs().max()).item()
+                torch.cuda.synchronize()
+                t0 = time.time()
+                for _ in range(50):
+                    kernels.moe_gemv(m, x[:1], torch.zeros(8, device=dev, dtype=torch.int32), big, bits=bits)
+                torch.cuda.synchronize()
+                dt = (time.time() - t0) / 50
+                print(f"L{L} {w} {'nvfp4' if m.nvfp4 else 'mxfp8'} bits={bits}: dequant bit-identical={same} "
+                      f"gemv rel err={rel:.1e}  8-expert gemv {dt * 1e3:.3f} ms ({gb / dt:.0f} GB/s)")
+                ok &= same and rel < (1e-3 if bits < 2 else 5e-3)
     print("PASS" if ok else "FAIL")
     sys.exit(0 if ok else 1)
 

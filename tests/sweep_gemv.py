@@ -21,7 +21,7 @@ for L, w in ((0, "w13"), (0, "w2"), (21, "w13"), (21, "w2")):
     xi = torch.zeros(8, device=dev, dtype=torch.int32)
     ref = torch.einsum("prk,k->pr", kernels.dequant(m, ids).float(), x[0].float())
     gb = 8 * (m.codes[0].numel() + m.scale[0].numel()) / 1e9
-    for bits in ((True, False) if m.nvfp4 else (True,)):
+    for bits in (1, 2):
      best = None
      for BR in (8, 16, 32, 64):
         for warps in (1, 2, 4, 8):
@@ -34,7 +34,7 @@ for L, w in ((0, "w13"), (0, "w2"), (21, "w13"), (21, "w2")):
                     kernels.moe_gemv(m, x, xi, ids, BR=BR, warps=warps, bits=bits)
                 torch.cuda.synchronize(dev)
                 dt = (time.perf_counter() - t) / 50
-                if err < 1e-4 and (best is None or dt < best[0]):
+                if err < (1e-4 if bits < 2 else 5e-3) and (best is None or dt < best[0]):
                     best = (dt, BR, warps)
             except Exception as e:  # noqa: BLE001
                 print("fail", BR, warps, type(e).__name__)

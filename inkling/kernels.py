@@ -1,7 +1,8 @@
 """Triton kernels for the stored expert formats (sm_86: no native fp4/fp8, decoded arithmetically).
 
-moe_gemv: y[p, r] = sum_k bf16(W[e_p, r, k]) * x[xi_p, k] for a list of (expert, input-row) pairs.
-          Weight values are rounded to bf16 first, matching transformers' dequantized weights.
+moe_gemv: y[p, r] = sum_k W[e_p, r, k] * x[xi_p, k] for a list of (expert, input-row) pairs.
+          bits 0/1: weight values rounded to bf16 first (bit-identical to transformers' dequantized weights);
+          bits 2: unrounded weights, scales applied per block (faster, tiny difference, see tests/test_kernels).
 dequant:  bf16 [n, rows, K] for a list of experts (prefill path, followed by cuBLAS matmuls).
 K must be a multiple of BK (2304 and 1152 are multiples of 128).
 """
@@ -30,6 +31,22 @@ def _e2m1_bits(n):
     norm = ((e + 126) << 23) | (m << 22)
     sub = tl.where(m != 0, 126 << 23, 0).to(tl.uint32)
     return (s | tl.where(e != 0, norm, sub)).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _e2m1_h(n):
+    """E2M1 nibble -> fp32 value * 2^-14, exact: the 4 bits placed in an fp16 pattern (s at 15, e1e0m at 11..9)
+    are the same number scaled by 2^-14, subnormal (e=0) included. 6 ops instead of ~14."""
+    h = ((n & 7) << 9) | ((n & 8) << 12)
+    return h.to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32)
+
+
+@triton.jit
+def _e4m3_h(b):
+    """E4M3 byte -> fp32 value * 2^-8, exact (fp16 pattern s at 15, eeeemmm at 13..7; subnormals included)."""
+    b = b.to(tl.int32)
+    h = ((b & 127) << 7) | ((b & 128) << 8)
+    return h.to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32)
 
 
 @triton.jit
@@ -85,7 +102,37 @@ def _gemv(codes_ptr, scale_ptr, fac_ptr, x_ptr, xi_ptr, ei_ptr, out_ptr, ROWS, K
     rmask = rows < ROWS
     acc = tl.zeros([BR], dtype=tl.float32)
     xrow = x_ptr + xi * K
-    if NVFP4:
+    if BITS == 2:
+        # fast path: unrounded weights, block scale applied once per 16 (NVFP4) / 32 (MXFP8) products
+        if NVFP4:
+            fac = tl.load(fac_ptr + e) * 16384.0
+            for k0 in range(0, K, BK):
+                jb = k0 // 2 + tl.arange(0, BK // 2)
+                byte = tl.load(codes_ptr + e * stride_ce + rows[:, None] * stride_cr + jb[None, :],
+                               mask=rmask[:, None], other=0).to(tl.int32)
+                sb = k0 // 16 + tl.arange(0, BK // 16)
+                sc = _e4m3(tl.load(scale_ptr + e * stride_se + rows[:, None] * stride_sr + sb[None, :],
+                                   mask=rmask[:, None], other=0))
+                lo = tl.reshape(_e2m1_h(byte & 15), (BR, BK // 16, 8))
+                hi = tl.reshape(_e2m1_h(byte >> 4), (BR, BK // 16, 8))
+                j = k0 + 2 * tl.arange(0, BK // 2)
+                xe = tl.reshape(tl.load(xrow + j).to(tl.float32), (BK // 16, 8))
+                xo = tl.reshape(tl.load(xrow + j + 1).to(tl.float32), (BK // 16, 8))
+                part = tl.sum(lo * xe[None, :, :] + hi * xo[None, :, :], axis=2)          # [BR, BK//16]
+                acc += tl.sum(part * sc, axis=1)
+            acc = acc * fac
+        else:
+            for k0 in range(0, K, BK):
+                kk = k0 + tl.arange(0, BK)
+                c = tl.load(codes_ptr + e * stride_ce + rows[:, None] * stride_cr + kk[None, :],
+                            mask=rmask[:, None], other=0)
+                sb = k0 // 32 + tl.arange(0, BK // 32)
+                sc = tl.load(scale_ptr + e * stride_se + rows[:, None] * stride_sr + sb[None, :],
+                             mask=rmask[:, None], other=127).to(tl.float32)
+                w = tl.reshape(_e4m3_h(c), (BR, BK // 32, 32))
+                x = tl.reshape(tl.load(xrow + kk).to(tl.float32), (BK // 32, 32))
+                acc += tl.sum(tl.sum(w * x[None, :, :], axis=2) * tl.exp2(sc - 119.0), axis=1)   # 2^8 folded
+    elif NVFP4:
         fac = tl.load(fac_ptr + e)
         for k0 in range(0, K, BK):
             lo, hi = _nvfp4_tile(codes_ptr, scale_ptr, e, rows, rmask, k0, stride_ce, stride_cr, stride_se,
@@ -140,7 +187,7 @@ import os  # noqa: E402
 # INKLING_GEMV="nv_rows,nv_warps,mx_rows,mx_warps,bits" ; default = best from tests/sweep_gemv (2026-11-26)
 _g = [int(v) for v in os.environ.get("INKLING_GEMV", "16,1,16,2,1").split(",")]
 GEMV_CFG = {True: (_g[0], _g[1]), False: (_g[2], _g[3])}
-GEMV_BITS = bool(_g[4])
+GEMV_BITS = _g[4]          # 0: exp2 decode, 1: fp32-bit decode, 2: fp16-bit decode + per-block scale (fast)
 
 
 def moe_gemv(m, x, x_idx, e_idx, BR=None, warps=None, bits=None):
