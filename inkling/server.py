@@ -302,9 +302,10 @@ class Engine:
             if pre:      # shortest remaining prefill first: a short prompt is not stuck behind a long one
                 r = min(pre, key=lambda q: len(q.ids) - q.done_prefill)
                 a, b = r.done_prefill, min(len(r.ids), r.done_prefill + self.a.chunk)
+                t_chunk = time.time()
                 logits = self.model.prefill(self.st, r.slot, torch.tensor(r.ids[a:b], dtype=torch.long))
                 r.done_prefill = b
-                self.mon.prefill_chunk(b - a)
+                self.mon.prefill_chunk(b - a, t_chunk)
                 if b == len(r.ids):
                     self.mon.prefill_done(r)
                     reason = self._emit(r, self._sample(logits[-1:], [r])[0])
@@ -312,6 +313,7 @@ class Engine:
                         self._finish(r, reason)
             dec = [r for r in self.active if r.done_prefill == len(r.ids) and r.last is not None]
             if dec:
+                t_dec = time.time()
                 logits = self.model.decode(self.st, [r.slot for r in dec], [r.last for r in dec])
                 toks = self._sample(logits, dec)
                 for r, t in zip(dec, toks):
@@ -319,7 +321,7 @@ class Engine:
                     if reason:
                         self._finish(r, reason)
                 self.stats["tokens"] += len(dec)
-                self.mon.decode_step(len(dec))
+                self.mon.decode_step(len(dec), t_dec)
             self.mon.tick(self)
 
     def submit(self, r):

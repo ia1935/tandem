@@ -19,7 +19,7 @@ class Monitor:
         self.logs = collections.deque(maxlen=log_lines)
         self.done = collections.deque(maxlen=history)
         self.active = {}
-        self.ev = collections.deque()          # (t, "prefill" | "decode", tokens)
+        self.ev = collections.deque()          # (t_start, t_end, "prefill" | "decode", tokens)
         self.t_start = time.time()
         self.totals = {"requests": 0, "prompt_tokens": 0, "generated_tokens": 0, "errors": 0}
         self._last_tick = 0.0
@@ -43,16 +43,16 @@ class Monitor:
         r.t_admit = time.time()
         self.log(f"[{r.rid}] slot {r.slot} (waited {r.t_admit - r.t0:.2f}s)")
 
-    def prefill_chunk(self, n):
-        self._event("prefill", n)
+    def prefill_chunk(self, n, t0=None):
+        self._event("prefill", n, t0)
 
     def prefill_done(self, r):
         dt = max(1e-6, time.time() - (r.t_admit or r.t0))
         r.prefill_tps = len(r.ids) / dt
         self.log(f"[{r.rid}] prefill {len(r.ids)} tok in {dt:.2f}s = {r.prefill_tps:.0f} tok/s")
 
-    def decode_step(self, n):
-        self._event("decode", n)
+    def decode_step(self, n, t0=None):
+        self._event("decode", n, t0)
 
     def finished(self, r, reason):
         now = time.time()
@@ -88,20 +88,27 @@ class Monitor:
                  f"pool={used:.0%} reserved")
 
     # ---- numbers ---------------------------------------------------------------------------------------------
-    def _event(self, kind, n):
+    def _event(self, kind, n, t0=None):
         now = time.time()
         with self.lock:
-            self.ev.append((now, kind, n))
-            while self.ev and self.ev[0][0] < now - WINDOW:
+            self.ev.append((t0 if t0 is not None else now, now, kind, n))
+            while self.ev and self.ev[0][1] < now - WINDOW - 60:
                 self.ev.popleft()
 
     def rates(self):
+        """Tokens per second over the last WINDOW s, each event's tokens spread over its own duration, so a
+        4 s prefill chunk counts as ~520 tok/s across those 4 s instead of a spike when it ends."""
         now = time.time()
+        lo = now - WINDOW
         with self.lock:
-            ev = [e for e in self.ev if e[0] >= now - WINDOW]
-        p = sum(n for _, k, n in ev if k == "prefill") / WINDOW
-        d = sum(n for _, k, n in ev if k == "decode") / WINDOW
-        return p, d
+            ev = list(self.ev)
+        tot = {"prefill": 0.0, "decode": 0.0}
+        for a, b, k, n in ev:
+            if b < lo:
+                continue
+            dur = max(b - a, 1e-6)
+            tot[k] += n * (min(b, now) - max(a, lo)) / dur if b > a else n
+        return tot["prefill"] / WINDOW, tot["decode"] / WINDOW
 
     @staticmethod
     def _row(r, reason=None):
