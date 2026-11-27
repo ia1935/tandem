@@ -291,6 +291,11 @@ class Engine:
 
     # ---- main loop --------------------------------------------------------------------------------------------
     def loop(self):
+        """Prefill and decode share the GPUs: while any stream is decoding, prefill runs in smaller chunks and
+        only when decode has had its share of time (--decode-share), so a long prompt arriving does not stall
+        streams that are already generating."""
+        share = min(max(self.a.decode_share, 0.05), 0.95)
+        debt = 0.0          # decode seconds owed for prefill time spent while decoders were waiting
         while True:
             self._admit()
             if not self.active:
@@ -299,29 +304,39 @@ class Engine:
             for r in [r for r in self.active if r.cancelled]:
                 self._finish(r, "cancelled")
             pre = [r for r in self.active if r.done_prefill < len(r.ids)]
-            if pre:      # shortest remaining prefill first: a short prompt is not stuck behind a long one
+            dec = [r for r in self.active if r.done_prefill == len(r.ids) and r.last is not None]
+            if not dec:
+                debt = 0.0
+            if pre and (not dec or debt <= 0):
+                # shortest remaining prefill first: a short prompt is not stuck behind a long one
                 r = min(pre, key=lambda q: len(q.ids) - q.done_prefill)
-                a, b = r.done_prefill, min(len(r.ids), r.done_prefill + self.a.chunk)
+                chunk = self.a.chunk if not dec else self.a.shared_chunk
+                a, b = r.done_prefill, min(len(r.ids), r.done_prefill + chunk)
                 t_chunk = time.time()
                 logits = self.model.prefill(self.st, r.slot, torch.tensor(r.ids[a:b], dtype=torch.long))
                 r.done_prefill = b
+                if dec:
+                    for d in self.devs:
+                        torch.cuda.synchronize(d)
+                    debt += (time.time() - t_chunk) * share / (1 - share)
                 self.mon.prefill_chunk(b - a, t_chunk)
                 if b == len(r.ids):
                     self.mon.prefill_done(r)
                     reason = self._emit(r, self._sample(logits[-1:], [r])[0])
                     if reason:
                         self._finish(r, reason)
-            dec = [r for r in self.active if r.done_prefill == len(r.ids) and r.last is not None]
+                dec = [r for r in self.active if r.done_prefill == len(r.ids) and r.last is not None]
             if dec:
                 t_dec = time.time()
                 logits = self.model.decode(self.st, [r.slot for r in dec], [r.last for r in dec])
-                toks = self._sample(logits, dec)
+                toks = self._sample(logits, dec)          # .tolist() syncs, so the time below is real
                 for r, t in zip(dec, toks):
                     reason = self._emit(r, t)
                     if reason:
                         self._finish(r, reason)
                 self.stats["tokens"] += len(dec)
                 self.mon.decode_step(len(dec), t_dec)
+                debt -= time.time() - t_dec
             self.mon.tick(self)
 
     def submit(self, r):
@@ -570,6 +585,8 @@ def main():
     ap.add_argument("--gpu-ctx", type=int, default=16384)
     ap.add_argument("--kv", default="int8", choices=["int8", "bf16"])
     ap.add_argument("--chunk", type=int, default=2048)
+    ap.add_argument("--shared-chunk", type=int, default=512, help="prefill chunk while other streams decode")
+    ap.add_argument("--decode-share", type=float, default=0.5, help="GPU time share for decode when both run")
     ap.add_argument("--graphs", action="store_true")
     ap.add_argument("--effort", default="low")
     ap.add_argument("--default-max-tokens", type=int, default=4096)
