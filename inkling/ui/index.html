@@ -15,19 +15,19 @@
   --mono:"IBM Plex Mono","JetBrains Mono",ui-monospace,Menlo,Consolas,monospace;
 }
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 html,body{height:100%;margin:0}
 body{background:var(--bg);color:var(--ink);font:14.5px/1.55 var(--sans);-webkit-font-smoothing:antialiased}
 button,input,select,textarea{font:inherit;color:inherit}
 button{cursor:pointer}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .num{font-family:var(--mono);font-variant-numeric:tabular-nums}
+code,pre,.logs,.num,td{font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0}
 
 /* ---------- shell ---------- */
 .app{display:grid;grid-template-columns:248px 1fr 280px;height:100vh}
 .app.monitor{grid-template-columns:248px 1fr}
 .app.monitor .rail{display:none}
-@media (max-width:1100px){.app{grid-template-columns:220px 1fr}.rail{display:none}}
-@media (max-width:760px){.app{grid-template-columns:1fr}.side{display:none}.side.open{display:flex;position:fixed;inset:0 30% 0 0;z-index:20}}
 
 .side{display:flex;flex-direction:column;background:var(--panel);border-right:1px solid var(--line);min-height:0}
 .brand{padding:18px 16px 14px;display:flex;align-items:baseline;gap:8px}
@@ -139,8 +139,9 @@ button{cursor:pointer}
 .stats>div{padding:14px 16px;border-right:1px solid var(--line)}
 .stats>div:last-child{border-right:0}
 @media (max-width:1000px){.stats{grid-template-columns:repeat(2,1fr)}.stats>div:nth-child(2){border-right:0}.stats>div:nth-child(-n+2){border-bottom:1px solid var(--line)}}
-.split{display:grid;grid-template-columns:1fr 300px;gap:22px}
-@media (max-width:1200px){.split{grid-template-columns:1fr}}
+.split{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:22px}
+.split>div{min-width:0}
+@media (max-width:1200px){.split{grid-template-columns:minmax(0,1fr)}}
 .card{border:1px solid var(--line);border-radius:var(--r);background:var(--panel);padding:14px 16px;margin-bottom:22px}
 table{width:100%;border-collapse:collapse;font-size:12.5px}
 th{color:var(--faint);font-weight:500;text-align:right;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
@@ -149,11 +150,16 @@ th:first-child,td:first-child,th:nth-child(2),td:nth-child(2),th:nth-child(3),td
 tr:last-child td{border-bottom:0}
 .tag{font-family:var(--sans);font-size:11.5px;padding:1px 7px;border-radius:999px;border:1px solid var(--line2);color:var(--muted)}
 .tag.prefill{color:var(--pre);border-color:#4d3c1e}.tag.decode{color:var(--dec);border-color:#2f4a35}
-.tag.queued{color:var(--muted)}.tag.cancelled,.tag.error{color:var(--bad);border-color:#5a2d27}.tag.length{color:var(--warn)}
+.tag.queued,.tag.stop{color:var(--muted)}.tag.cancelled,.tag.error{color:var(--bad);border-color:#5a2d27}.tag.length{color:var(--warn)}
 .none{color:var(--faint);font-size:13px;padding:6px 0}
 .logs{background:#0c0c0b;border:1px solid var(--line);border-radius:var(--r-sm);padding:10px 12px;height:320px;overflow:auto;font:12px/1.55 var(--mono);color:#b9b5aa;white-space:pre}
 .logs .l-done{color:var(--dec)}.logs .l-pre{color:var(--pre)}.logs .l-err{color:var(--bad)}.logs .l-st{color:var(--faint)}
 .tablewrap{overflow:auto}
+
+/* responsive (last, so it wins over the base rules) */
+@media (max-width:1100px){.app,.app.monitor{grid-template-columns:220px 1fr}.rail{display:none}}
+@media (max-width:760px){.app,.app.monitor{grid-template-columns:1fr}.side{display:none}
+  .side.open{display:flex;position:fixed;inset:0 25% 0 0;z-index:20;box-shadow:0 0 0 100vmax rgba(0,0,0,.5)}}
 </style>
 </head>
 <body>
