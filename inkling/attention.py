@@ -36,8 +36,38 @@ def merge(a, b):
     return m, l1 * c1 + l2 * c2, a1 * c1[..., None] + a2 * c2[..., None]
 
 
-def blocked(q, K, V, scale, state, key_block=8192, row_block=768):
+FAR_KB = 4096   # fixed key block for the flex far segment (one compiled shape per chunk length)
+
+
+def far_flex(q, K, V, scale, state, T):
+    """Bias-free, fully visible key segment via FlexAttention, in fixed FAR_KB blocks (tail padded, masked
+    with a tensor length so it never recompiles). q [nkv, R=rep*T, hd]; K/V [nkv, S, hd]."""
+    flex, create_block_mask = _flex()
+    nkv, R, hd = q.shape
+    rep = R // T
+    qh = q.view(nkv, rep, T, hd).reshape(1, nkv * rep, T, hd)
+    S = K.shape[1]
+    for s0 in range(0, S, FAR_KB):
+        n = min(FAR_KB, S - s0)
+        Kb, Vb = K[:, s0:s0 + n], V[:, s0:s0 + n]
+        if n < FAR_KB:
+            pad = Kb.new_zeros(nkv, FAR_KB - n, hd)
+            Kb, Vb = torch.cat([Kb, pad], 1), torch.cat([Vb, pad], 1)
+        n_t = torch.tensor(n, device=q.device)
+        bm = create_block_mask(lambda b, h, qi, kv: kv < n_t, 1, None, T, FAR_KB, device=q.device)
+        o, lse = flex(qh, Kb[None].to(qh.dtype), Vb[None].to(qh.dtype), block_mask=bm, enable_gqa=True,
+                      return_lse=True, scale=scale)
+        o = o[0].float().reshape(nkv, R, hd)
+        lse = lse[0].float().reshape(nkv, R)
+        state = merge(state, (lse, torch.ones_like(lse), o))
+    return state
+
+
+def blocked(q, K, V, scale, state, key_block=8192, row_block=768, T=None):
     """Merge a bias-free key segment into state (both on the same device)."""
+    if (T is not None and os.environ.get("INKLING_ATTN", "torch") == "flex"
+            and os.environ.get("INKLING_FAR_FLEX", "1") == "1"):
+        return far_flex(q, K, V, scale, state, T)
     R, S = q.shape[1], K.shape[1]
     out_m, out_l, out_a = state
     ms, ls, accs = [], [], []
@@ -171,7 +201,7 @@ def attend(cfg, st, s, visit, q, k, v, rel, sink, pos0):
         g = st.mirror_len(s, vi, near_start)
         if g > 0:
             Kg, Vg = st.mirror[vi]
-            state = blocked(qg, Kg[s, :, :g], Vg[s, :, :g], scale, state)
+            state = blocked(qg, Kg[s, :, :g], Vg[s, :, :g], scale, state, T=T if T > 1 else None)
         if near_start > g:
             if T == 1:   # decode: attend over host RAM on the CPU, only q and the partial cross PCIe
                 cs = tuple(x.cpu() for x in state)
@@ -181,7 +211,7 @@ def attend(cfg, st, s, visit, q, k, v, rel, sink, pos0):
                 gi = st.gidx[vi]
                 for pg, lo, hi in st.host_range_pages(s, g, near_start):
                     Kp, Vp = st.pool.read(pg, gi, lo, hi, dev)
-                    state = blocked(qg, Kp, Vp, scale, state)
+                    state = blocked(qg, Kp, Vp, scale, state, T=T)
 
     # near segment: ring [near_start, pos0) + current chunk, with relative bias and causal/window mask
     if pos0 > near_start:
