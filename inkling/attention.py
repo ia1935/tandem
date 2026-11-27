@@ -298,11 +298,15 @@ def attend_decode(cfg, st, s, visit, q, k, v, rel, sink, p, p_int=None):
             widx = torch.clamp(p, max=cap).view(1)
             Kg[s].index_copy_(1, widx, k.view(nkv, 1, hd))
             Vg[s].index_copy_(1, widx, v.view(nkv, 1, hd))
-            Km, Vm = Kg[s][:, :cap], Vg[s][:, :cap]
-            far = st.mirror_j[dev] <= p - W
-            lg = torch.matmul(qg, Km.transpose(1, 2)).float() * scale
-            lg = lg.masked_fill(~far.view(1, 1, cap), NEG)
-            state = merge(state, _partial_logits(lg, Vm))
+            # read only the first `ml` mirror positions (a bucket set per step by the decoder, baked into the
+            # graph); positions past it are not far yet for any slot in this step
+            ml = min(cap, getattr(st, "decode_mlen", cap))
+            if ml > 0:
+                Km, Vm = Kg[s][:, :ml], Vg[s][:, :ml]
+                far = st.mirror_j[dev][:ml] <= p - W
+                lg = torch.matmul(qg, Km.transpose(1, 2)).float() * scale
+                lg = lg.masked_fill(~far.view(1, 1, ml), NEG)
+                state = merge(state, _partial_logits(lg, Vm))
         if p_int is not None and p_int - W + 1 > cap:          # far segment continues in host RAM
             cs = tuple(x.cpu() for x in state)
             cs = cpu_partial_pages(qg.cpu(), st, s, vi, cap, p_int - W + 1, scale, cs)

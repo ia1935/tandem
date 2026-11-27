@@ -6,6 +6,7 @@ Between segments the carried activations (x, block states, pass bookkeeping) are
 Graphs are captured per slot tuple after one eager step (which warms up cuBLAS/Triton), and only used
 when no slot needs host-RAM attention (graphs cannot contain the CPU part).
 """
+import os
 import torch
 
 BF = torch.bfloat16
@@ -50,6 +51,19 @@ def plan_segments(cfg, w):
         else:
             segs.append((dev, [v]))
     return segs
+
+
+def mirror_bucket(n_far, cap, host=False):
+    """Mirror positions global attention must read this step: 0 if nothing is far yet, else the next power of
+    two >= n_far (min 1024), capped at the mirror size. Few distinct values -> few graph variants per slot set."""
+    if host or os.environ.get("INKLING_MIRROR_BUCKET", "1") == "0":
+        return cap
+    if n_far <= 0:
+        return 0
+    b = 1024
+    while b < n_far:
+        b *= 2
+    return min(b, cap)
 
 
 class Decoder:
@@ -154,11 +168,12 @@ class Decoder:
             st.reserve(s, st.pos[s] + 1)
         st.set_decode_positions(slots)
         x0 = self.w.embed[torch.as_tensor(tokens, dtype=torch.long)].to(self.w.head_device)
-        key = tuple(slots)
         host = any(st.pos[s] - cfg.window + 1 > st.gpu_ctx for s in slots)
+        st.decode_mlen = mirror_bucket(max(st.pos[s] for s in slots) - cfg.window + 1, st.gpu_ctx, host)
+        key = (tuple(slots), st.decode_mlen)
         if self.graphs_on and not host and key in self.seen:
             if key not in self.graphs:
-                self.graphs[key] = self._capture(key, x0)
+                self.graphs[key] = self._capture(key[0], x0)
             logits = self._replay(self.graphs[key], x0)
         else:
             batch = Batch(list(slots), [st.pos[s] for s in slots], [1] * len(slots), st=st, decode=True)
