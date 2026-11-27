@@ -95,6 +95,18 @@ class OutputParser:
         return out
 
 
+def timings(r, n_prompt):
+    """llama.cpp-style timings (read by llama-swap's Activity view). Prompt phase = submit -> first token."""
+    now = time.time()
+    tf = r.t_first or now
+    pm, gm = max(1e-6, (tf - r.t0) * 1e3), max(1e-6, (now - tf) * 1e3)
+    gen = max(0, r.generated - 1)            # first token is produced by the prefill step
+    return {"cache_n": 0, "prompt_n": n_prompt, "prompt_ms": round(pm, 1),
+            "prompt_per_second": round(n_prompt / pm * 1e3, 2),
+            "predicted_n": r.generated, "predicted_ms": round(gm, 1),
+            "predicted_per_second": round(gen / gm * 1e3, 2) if gen else 0.0}
+
+
 class Request:
     def __init__(self, ids, max_tokens, temperature, top_p, stream):
         self.ids = ids
@@ -303,6 +315,7 @@ class Handler(BaseHTTPRequestHandler):
                         last = chunk({}, fin)
                         last["usage"] = {"prompt_tokens": len(ids), "completion_tokens": r.generated,
                                          "total_tokens": len(ids) + r.generated}
+                        last["timings"] = timings(r, len(ids))
                         send(last)
                         send("[DONE]")
                         self.wfile.write(b"0\r\n\r\n")
@@ -334,13 +347,11 @@ class Handler(BaseHTTPRequestHandler):
         if parser.tool_calls:
             msg["tool_calls"] = parser.tool_calls
         fin = "tool_calls" if parser.tool_calls else ("length" if reason == "length" else "stop")
-        dt = time.time() - r.t0
         self._json(200, {"id": cid, "object": "chat.completion", "created": created, "model": MODEL_ID,
                          "choices": [{"index": 0, "message": msg, "finish_reason": fin}],
                          "usage": {"prompt_tokens": len(ids), "completion_tokens": r.generated,
                                    "total_tokens": len(ids) + r.generated},
-                         "timings": {"total_s": round(dt, 3),
-                                     "ttft_s": round((r.t_first or time.time()) - r.t0, 3)}})
+                         "timings": timings(r, len(ids))})
 
 
 def main():
