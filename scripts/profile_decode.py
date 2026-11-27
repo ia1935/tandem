@@ -11,9 +11,9 @@ import statistics
 import sys
 import time
 
-for k, v in {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True", "INKLING_GEMV": "16,1,16,2,1",
+for k, v in {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True", "INKLING_GEMV": "16,2,16,2,2",
              "INKLING_ATTN": "flex", "INKLING_FAR_FLEX": "1", "INKLING_MOE_PREFILL": "grouped",
-             "INKLING_STACK": "1", "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}.items():
+             "INKLING_STACK": "1", "INKLING_COMPILE": "1", "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}.items():
     os.environ.setdefault(k, v)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 

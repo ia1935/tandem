@@ -94,3 +94,15 @@ compile vs eager KL 2.5e-3 / top-1 99.2% -> within noise. Parity PASS both ways.
 Accepted (c1 +21%, c2 +17%, c4 +10%). Profile after: 41.1 ms/step, 7.5K kernels. First c2/c4 sample includes
 a one-time compile per batch size -> server warm-up now runs 2..4 concurrent requests. prefill2k -5% is 2
 samples; recheck. Next: dense cuBLAS GEMV/GEMM 17 ms (2.6 GB -> 8 ms at 330 GB/s), experts GEMV 15 ms.
+
+### 02:09 expert GEMV fast decode (INKLING_GEMV bits=2)
+E2M1/E4M3 decoded via an fp16 bit pattern (exact, constant 2^-14 / 2^-8 folded into the block scale), scale
+applied once per 16/32 products; weights no longer rounded to bf16 first (NVFP4 rel diff 2.3e-3 vs the
+bf16-rounded reference; MXFP8 identical). Isolated 8-expert GEMV: NVFP4 125 -> 245-264 GB/s, MXFP8
+195 -> 317-322 GB/s (ceiling ~330). Drift: floor KL 1.65e-3 / top-1 99.2%, fast 1.95e-3 / 98.3% -> noise.
+| run | c1 | c2 | c4 | prefill 2K | prefill 16K |
+|---|---:|---:|---:|---:|---:|
+| ctl-k (compile) | 24.28 | 32.58 | 38.52 | 531 | 520 |
+| fast | **29.64** | **42.34** | **53.33** | 531 | 519 |
+| ctl-l (compile) | 24.25 | 32.51 | 38.52 | 531 | 519 |
+Accepted: c1 +22%, c2 +30%, c4 +38%. Since the session start of this push: c1 20.1 -> 29.6 (+48%).

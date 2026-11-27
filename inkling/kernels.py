@@ -185,7 +185,7 @@ def _args(m):
 import os  # noqa: E402
 
 # INKLING_GEMV="nv_rows,nv_warps,mx_rows,mx_warps,bits" ; default = best from tests/sweep_gemv (2026-11-26)
-_g = [int(v) for v in os.environ.get("INKLING_GEMV", "16,1,16,2,1").split(",")]
+_g = [int(v) for v in os.environ.get("INKLING_GEMV", "16,2,16,2,2").split(",")]
 GEMV_CFG = {True: (_g[0], _g[1]), False: (_g[2], _g[3])}
 GEMV_BITS = _g[4]          # 0: exp2 decode, 1: fp32-bit decode, 2: fp16-bit decode + per-block scale (fast)
 
