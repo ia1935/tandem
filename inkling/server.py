@@ -312,6 +312,19 @@ class Engine:
 ENGINE = None
 
 
+def warmup(e, lengths=(16, 40, 300)):
+    """Run tiny requests before reporting ready so torch.compile (flex) and graph capture happen here, not on
+    the first user request. Two lengths are needed: the second recompile marks the shape dynamic."""
+    t = time.time()
+    for n in lengths:
+        r = Request([e.chat.encode("hi")[0]] * n, 3, 0.0, 1.0, False)
+        e.submit(r)
+        while r.out.get()[0] != "done":
+            pass
+    e.stats.update(requests=0, tokens=0)
+    print(f"warmup {time.time() - t:.0f}s", flush=True)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -513,6 +526,7 @@ def main():
     a = ap.parse_args()
     t0 = time.time()
     ENGINE = Engine(a)
+    warmup(ENGINE)
     print(f"ready in {time.time() - t0:.0f}s on {a.host}:{a.port} slots={a.slots} pool={ENGINE.pool.tokens} "
           f"gpu_ctx={a.gpu_ctx} kv={a.kv} graphs={a.graphs}", flush=True)
     ThreadingHTTPServer((a.host, a.port), Handler).serve_forever()
