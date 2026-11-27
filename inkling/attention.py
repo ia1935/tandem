@@ -129,7 +129,7 @@ def _flex():
         import torch._dynamo
         from torch.nn.attention.flex_attention import create_block_mask, flex_attention
         torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
-        _FLEX["fn"] = torch.compile(flex_attention, dynamic=False)
+        _FLEX["fn"] = torch.compile(flex_attention, dynamic=os.environ.get("INKLING_FLEX_DYNAMIC", "1") == "1")
         _FLEX["mask"] = create_block_mask
     return _FLEX["fn"], _FLEX["mask"]
 
