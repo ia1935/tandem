@@ -1,6 +1,7 @@
-# llama-swap entry (proposed, not applied)
+# llama-swap entry (applied 2026-11-27, user approved)
 
-`~/llama/config.yaml` is outside `~/inkling/`, so this is added only with the user's go-ahead.
+Added to `~/llama/config.yaml` before `groups:` (backup: `~/llama/config.yaml.bak-20261127-inkling`).
+llama-swap runs with `--watch-config`, so no restart is needed.
 
 ```yaml
   inkling-2m:
@@ -20,3 +21,7 @@ Notes:
 - The engine needs both GPUs to itself; llama-swap's one-model-at-a-time swapping already guarantees that.
 - Thinking is always on; `reasoning_effort` (`none`..`max`) or `chat_template_kwargs.enable_thinking=false`
   select the effort. Default effort is `low` (`--effort`).
+
+Dashboard: `http://<pc-ip>:8080/ui/` -> Activity shows per-request prompt tok/s and generation tok/s
+(the server emits llama.cpp-style `timings`); raw: `/api/metrics/activity`, `/api/metrics/stats`.
+Cold load ~40 s (weights, 31.5 GiB pinned pool, compile/graph warm-up), then the first request is fast.

@@ -63,7 +63,13 @@ Bench (short context, `bench/PLAN.md`): c1 20.1, c2 27.9, c4 35.2 tok/s aggregat
 518 tok/s (16K). Start: c1 5.9, c4 13.5, prefill 408 / 325.
 
 Not measured: a full 1M-token request (prefill extrapolates to >1 h), decode speed at >256K.
-Next: llama-swap entry (`docs/llama-swap.md`, needs approval), decode GEMV at ~100 of 330 GB/s.
+OpenAI Chat Completions: `tests/test_openai_compat.py` (official `openai` client through llama-swap) 15/15:
+model echo, developer/system roles, text part arrays, max_completion_tokens, stop, streaming + include_usage,
+tool calls (plain + streamed + result round trip), tool_choice none, reasoning_content, seed, OpenAI error
+objects. Not supported: n>1, images, logprobs, forced tool_choice. Minimum effort still reasons (model card).
+Served as `inkling-2m` in llama-swap; dashboard = llama-swap UI Activity (`docs/llama-swap.md`).
+
+Next: decode GEMV at ~100 of 330 GB/s.
 
 ## Risks
 - Speed at long context is set by DDR4 bandwidth; no way around it on this box.
