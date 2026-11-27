@@ -95,3 +95,17 @@ for d in sorted(per):
     for n, v in names[d].most_common(8):
         print(f"      {v:6.2f}  {n}")
 print(f"\nkernel sum {tot:.2f} ms/step vs graph wall {g:.2f} ms -> gaps {g - tot:.2f} ms")
+
+if os.environ.get("SHAPES") == "1":       # dense matmul shapes: GPU time per step and achieved bandwidth
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes=True) as prof:
+        for _ in range(N):
+            m.decode(st, slots, [1000] * B)
+        sync()
+    rows = []
+    for e in prof.key_averages(group_by_input_shape=True):
+        if e.key in ("aten::mm", "aten::addmm", "aten::bmm", "aten::matmul", "aten::linear") and e.device_time_total:
+            rows.append((e.device_time_total / 1e3 / N, e.count / N, e.key, str(e.input_shapes)[:110]))
+    rows.sort(reverse=True)
+    print("\ndense ops by shape (ms/step, calls/step):")
+    for t, c, k, sh in rows[:25]:
+        print(f"  {t:6.2f} ms  {c:5.0f}x  {k:11s} {sh}")
