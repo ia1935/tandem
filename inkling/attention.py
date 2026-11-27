@@ -307,7 +307,18 @@ def attend_decode(cfg, st, s, visit, q, k, v, rel, sink, p, p_int=None):
                 lg = torch.matmul(qg, Km.transpose(1, 2)).float() * scale
                 lg = lg.masked_fill(~far.view(1, 1, ml), NEG)
                 state = merge(state, _partial_logits(lg, Vm))
-        if p_int is not None and p_int - W + 1 > cap:          # far segment continues in host RAM
+        if p_int is None and getattr(st, "decode_host", False):
+            # graph-captured host attention: D2H q + partial, C++ host node merges the host pages, H2D back
+            from .cpu_attn import launch_host
+            hb = st.host_node(vi, s, nkv, rep, hd, scale)
+            m0, l0, a0 = state
+            hb["q"].copy_(qg.float(), non_blocking=True)
+            hb["m"].copy_(m0, non_blocking=True)
+            hb["l"].copy_(l0, non_blocking=True)
+            hb["acc"].copy_(a0, non_blocking=True)
+            launch_host(hb["ctx"], torch.cuda.current_stream(dev).cuda_stream)
+            state = tuple(hb[n].to(dev, non_blocking=True) for n in ("m", "l", "acc"))
+        elif p_int is not None and p_int - W + 1 > cap:        # far segment continues in host RAM (eager)
             cs = tuple(x.cpu() for x in state)
             cs = cpu_partial_pages(qg.cpu(), st, s, vi, cap, p_int - W + 1, scale, cs)
             state = tuple(x.to(dev) for x in cs)

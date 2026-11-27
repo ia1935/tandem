@@ -178,8 +178,12 @@ class Decoder:
         x0 = self.w.embed[torch.as_tensor(tokens, dtype=torch.long)].to(self.w.head_device)
         host = any(st.pos[s] - cfg.window + 1 > st.gpu_ctx for s in slots)
         st.decode_mlen = mirror_bucket(max(st.pos[s] for s in slots) - cfg.window + 1, st.gpu_ctx, host)
-        key = (tuple(slots), st.decode_mlen)
-        if self.graphs_on and not host and key in self.seen:
+        host_graph = host and os.environ.get("INKLING_HOST_GRAPH", "0") == "1"
+        st.decode_host = host_graph
+        for s in slots:                  # read by the graph host node at replay time
+            st.pos_host[s] = st.pos[s]
+        key = (tuple(slots), st.decode_mlen, host_graph)
+        if self.graphs_on and (not host or host_graph) and key in self.seen:
             if key not in self.graphs:
                 self.graphs[key] = self._capture(key[0], x0)
             logits = self._replay(self.graphs[key], x0)

@@ -35,28 +35,15 @@ inline void load_row<int8_t>(const int8_t* p, const float* s, size_t idx, int hd
     for (int d = 0; d < hd; d++) f[d] = static_cast<float>(r[d]) * sc;
 }
 
+// Partial (m, l, acc) over `segs` for q [nkv, R, hd] fp32, written to om/ol/oa (om = -inf, ol = oa = 0 first).
 template <typename KT>
-std::vector<torch::Tensor> attn_impl(torch::Tensor q, torch::Tensor K, torch::Tensor V, torch::Tensor Ks,
-                                     torch::Tensor Vs, int64_t gi, torch::Tensor pages, double scale) {
-    const int nkv = q.size(0), R = q.size(1), hd = q.size(2);
-    const int64_t nvis = K.size(1), P = K.size(3);
-    TORCH_CHECK(K.size(2) == nkv && K.size(4) == hd);
-    auto pa = pages.accessor<int64_t, 2>();
-    const int CH = 2048;
-    std::vector<Seg> segs;
-    for (int64_t i = 0; i < pages.size(0); i++)
-        for (int64_t lo = pa[i][1]; lo < pa[i][2]; lo += CH)
-            segs.push_back({pa[i][0], (int)lo, (int)std::min<int64_t>(lo + CH, pa[i][2])});
+static void attn_core(const float* qp, int nkv, int R, int hd, const KT* Kp, const KT* Vp, const float* Ksp,
+                      const float* Vsp, int64_t nvis, int64_t P, int64_t gi, const std::vector<Seg>& segs, float sc,
+                      float* pm, float* pl, float* pacc) {
     const int nseg = segs.size();
     const int ntask = nkv * nseg;
     const float NEG = -std::numeric_limits<float>::infinity();
     std::vector<float> M((size_t)ntask * R, NEG), L((size_t)ntask * R, 0.f), A((size_t)ntask * R * hd, 0.f);
-    const KT* Kp = reinterpret_cast<const KT*>(K.data_ptr());
-    const KT* Vp = reinterpret_cast<const KT*>(V.data_ptr());
-    const float* Ksp = Ks.numel() ? Ks.data_ptr<float>() : nullptr;
-    const float* Vsp = Vs.numel() ? Vs.data_ptr<float>() : nullptr;
-    const float* qp = q.data_ptr<float>();
-    const float sc = static_cast<float>(scale);
 
 #pragma omp parallel for schedule(dynamic)
     for (int t = 0; t < ntask; t++) {
@@ -102,12 +89,6 @@ std::vector<torch::Tensor> attn_impl(torch::Tensor q, torch::Tensor K, torch::Te
             }
         }
     }
-    auto om = torch::full({nkv, R}, NEG, torch::kFloat32);
-    auto ol = torch::zeros({nkv, R}, torch::kFloat32);
-    auto oa = torch::zeros({nkv, R, hd}, torch::kFloat32);
-    float* pm = om.data_ptr<float>();
-    float* pl = ol.data_ptr<float>();
-    float* pacc = oa.data_ptr<float>();
     for (int h = 0; h < nkv; h++)
         for (int s = 0; s < nseg; s++) {
             const int t = h * nseg + s;
@@ -124,8 +105,94 @@ std::vector<torch::Tensor> attn_impl(torch::Tensor q, torch::Tensor K, torch::Te
                 m1 = nm;
             }
         }
+}
+
+static void split_segs(std::vector<Seg>& segs, int64_t pg, int64_t lo, int64_t hi) {
+    const int CH = 2048;
+    for (; lo < hi; lo += CH) segs.push_back({pg, (int)lo, (int)std::min<int64_t>(lo + CH, hi)});
+}
+
+template <typename KT>
+std::vector<torch::Tensor> attn_impl(torch::Tensor q, torch::Tensor K, torch::Tensor V, torch::Tensor Ks,
+                                     torch::Tensor Vs, int64_t gi, torch::Tensor pages, double scale) {
+    const int nkv = q.size(0), R = q.size(1), hd = q.size(2);
+    TORCH_CHECK(K.size(2) == nkv && K.size(4) == hd);
+    auto pa = pages.accessor<int64_t, 2>();
+    std::vector<Seg> segs;
+    for (int64_t i = 0; i < pages.size(0); i++) split_segs(segs, pa[i][0], pa[i][1], pa[i][2]);
+    const float NEG = -std::numeric_limits<float>::infinity();
+    auto om = torch::full({nkv, R}, NEG, torch::kFloat32);
+    auto ol = torch::zeros({nkv, R}, torch::kFloat32);
+    auto oa = torch::zeros({nkv, R, hd}, torch::kFloat32);
+    attn_core<KT>(q.data_ptr<float>(), nkv, R, hd, reinterpret_cast<const KT*>(K.data_ptr()),
+                  reinterpret_cast<const KT*>(V.data_ptr()), Ks.numel() ? Ks.data_ptr<float>() : nullptr,
+                  Vs.numel() ? Vs.data_ptr<float>() : nullptr, K.size(1), K.size(3), gi, segs,
+                  static_cast<float>(scale), om.data_ptr<float>(), ol.data_ptr<float>(), oa.data_ptr<float>());
     return {om, ol, oa};
 }
+
+// ---- host node for CUDA graphs --------------------------------------------------------------------------------
+// A graph copies q and the GPU partial (m, l, acc) into pinned buffers, then a host node (cuLaunchHostFunc) runs
+// host_fn: attention over this slot's host pages for positions [cap, pos - W + 1) merged in place into the
+// buffers, which the graph copies back. Position and page table are read from pinned arrays at replay time, so
+// one captured graph serves every position. No CUDA calls in here (host-node rule).
+struct HostCtx {
+    const void* K; const void* V; const float* Ks; const float* Vs; bool int8;
+    int64_t nvis, P, gi, cap, W; int nkv, R, hd; float scale;
+    float* q; float* m; float* l; float* acc;
+    const int64_t* pos;     // pinned [1]: current decode position of the slot
+    const int64_t* pages;   // pinned [max_pages]: the slot's page ids
+};
+
+static void host_fn(void* p) {
+    const HostCtx& c = *static_cast<HostCtx*>(p);
+    const int64_t a = c.cap, b = *c.pos - c.W + 1;
+    if (b <= a) return;
+    std::vector<Seg> segs;
+    for (int64_t t = a; t < b;) {
+        const int64_t j = t / c.P, off = t % c.P, n = std::min(b - t, c.P - off);
+        split_segs(segs, c.pages[j], off, off + n);
+        t += n;
+    }
+    const float NEG = -std::numeric_limits<float>::infinity();
+    const size_t nr = (size_t)c.nkv * c.R;
+    std::vector<float> om(nr, NEG), ol(nr, 0.f), oa(nr * c.hd, 0.f);
+    if (c.int8)
+        attn_core<int8_t>(c.q, c.nkv, c.R, c.hd, (const int8_t*)c.K, (const int8_t*)c.V, c.Ks, c.Vs, c.nvis, c.P,
+                          c.gi, segs, c.scale, om.data(), ol.data(), oa.data());
+    else
+        attn_core<uint16_t>(c.q, c.nkv, c.R, c.hd, (const uint16_t*)c.K, (const uint16_t*)c.V, nullptr, nullptr,
+                            c.nvis, c.P, c.gi, segs, c.scale, om.data(), ol.data(), oa.data());
+    for (size_t r = 0; r < nr; r++) {           // merge the host partial into the GPU partial (in place)
+        const float m2 = om[r];
+        if (m2 == NEG) continue;
+        const float m1 = c.m[r], nm = std::max(m1, m2);
+        const float c1 = (m1 == NEG) ? 0.f : std::exp(m1 - nm), c2 = std::exp(m2 - nm);
+        c.l[r] = c.l[r] * c1 + ol[r] * c2;
+        for (int d = 0; d < c.hd; d++) c.acc[r * c.hd + d] = c.acc[r * c.hd + d] * c1 + oa[r * c.hd + d] * c2;
+        c.m[r] = nm;
+    }
+}
+
+int64_t host_ctx(torch::Tensor K, torch::Tensor V, torch::Tensor Ks, torch::Tensor Vs, int64_t gi, int64_t cap,
+                 int64_t W, double scale, torch::Tensor q, torch::Tensor m, torch::Tensor l, torch::Tensor acc,
+                 torch::Tensor pos, torch::Tensor pages) {
+    for (auto* t : {&q, &m, &l, &acc}) TORCH_CHECK(t->dtype() == torch::kFloat32 && t->is_contiguous() && t->is_pinned());
+    TORCH_CHECK(pos.dtype() == torch::kInt64 && pages.dtype() == torch::kInt64 && pages.is_contiguous());
+    auto* c = new HostCtx();   // lives as long as the graphs that reference it (process lifetime)
+    c->K = K.data_ptr(); c->V = V.data_ptr(); c->int8 = K.dtype() == torch::kInt8;
+    c->Ks = c->int8 ? Ks.data_ptr<float>() : nullptr; c->Vs = c->int8 ? Vs.data_ptr<float>() : nullptr;
+    c->nvis = K.size(1); c->P = K.size(3); c->gi = gi; c->cap = cap; c->W = W;
+    c->nkv = q.size(0); c->R = q.size(1); c->hd = q.size(2); c->scale = (float)scale;
+    c->q = q.data_ptr<float>(); c->m = m.data_ptr<float>(); c->l = l.data_ptr<float>(); c->acc = acc.data_ptr<float>();
+    c->pos = pos.data_ptr<int64_t>(); c->pages = pages.data_ptr<int64_t>();
+    return reinterpret_cast<int64_t>(c);
+}
+
+int64_t host_fn_ptr() { return reinterpret_cast<int64_t>(&host_fn); }
+
+// run the host function directly (tests / eager use)
+void host_run(int64_t ctx) { host_fn(reinterpret_cast<void*>(ctx)); }
 
 std::vector<torch::Tensor> cpu_attn(torch::Tensor q, torch::Tensor K, torch::Tensor V, torch::Tensor Ks,
                                     torch::Tensor Vs, int64_t gi, torch::Tensor pages, double scale) {
@@ -139,4 +206,9 @@ std::vector<torch::Tensor> cpu_attn(torch::Tensor q, torch::Tensor K, torch::Ten
     return attn_impl<uint16_t>(q, K, V, Ks, Vs, gi, pages, scale);
 }
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("cpu_attn", &cpu_attn, "host-pool decode attention"); }
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("cpu_attn", &cpu_attn, "host-pool decode attention");
+    m.def("host_ctx", &host_ctx, "context for the graph host node");
+    m.def("host_fn_ptr", &host_fn_ptr, "address of the host node function");
+    m.def("host_run", &host_run, "run the host node function now");
+}

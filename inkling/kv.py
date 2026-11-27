@@ -95,6 +95,11 @@ class State:
         self.pos = [0] * n_slots
         self.pages = [[] for _ in range(n_slots)]
         self.busy = [False] * n_slots
+        # pinned copies read by the graph host node (C++): decode position and page table per slot
+        pin = torch.cuda.is_available()
+        self.pos_host = torch.zeros(n_slots, dtype=torch.long, pin_memory=pin)
+        self.page_tab = torch.zeros(n_slots, max(1, pool.n_pages), dtype=torch.long, pin_memory=pin)
+        self.host_bufs = {}
         self.tails, self.ring, self.mirror, self.gidx, self.stage = {}, {}, {}, {}, {}
         S, H, nkv, hd, W = n_slots, cfg.hidden, cfg.n_kv, cfg.head_dim, cfg.window
         devs = sorted({weights.layers[v.layer].device for v in cfg.visits} | {weights.head_device}, key=str)
@@ -136,7 +141,9 @@ class State:
     def reserve(self, s: int, n_tokens: int):
         need = (n_tokens + self.pool.page - 1) // self.pool.page
         while len(self.pages[s]) < need:
-            self.pages[s].append(self.pool.alloc())
+            pg = self.pool.alloc()
+            self.page_tab[s, len(self.pages[s])] = pg
+            self.pages[s].append(pg)
 
     # ---- global KV -------------------------------------------------------------------------------------------
     def mirror_len(self, s, vi, upto):
@@ -204,6 +211,19 @@ class State:
                     if self.pool.int8:
                         self.pool.Ks[pg, gi, :, off] = Ks[i, s]
                         self.pool.Vs[pg, gi, :, off] = Vs[i, s]
+
+    def host_node(self, vi, s, nkv, rep, hd, scale):
+        """Pinned (q, m, l, acc) buffers + C++ context for the graph host node of (visit, slot)."""
+        key = (vi, s)
+        if key not in self.host_bufs:
+            from .cpu_attn import ext
+            b = {"q": torch.zeros(nkv, rep, hd, pin_memory=True), "m": torch.zeros(nkv, rep, pin_memory=True),
+                 "l": torch.zeros(nkv, rep, pin_memory=True), "acc": torch.zeros(nkv, rep, hd, pin_memory=True)}
+            p = self.pool
+            b["ctx"] = ext().host_ctx(p.K, p.V, p.Ks, p.Vs, self.gidx[vi], self.gpu_ctx, self.cfg.window, scale,
+                                      b["q"], b["m"], b["l"], b["acc"], self.pos_host[s:s + 1], self.page_tab[s])
+            self.host_bufs[key] = b
+        return self.host_bufs[key]
 
     def host_range_pages(self, s, a, b):
         P = self.pool.page
