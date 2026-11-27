@@ -42,31 +42,28 @@ Only the 4 global layers grow with context, so they are the only thing moved to 
 4. 4-slot scheduler + shared pool accounting (2M budget); OpenAI server; llama-swap entry.
 5. Optional: DSpark speculative decoding (mtp.safetensors), vision tower.
 
-## Status (2026-11-26)
-Done and verified:
-- Engine v0 in PyTorch (`inkling/`): full forward (48 visits, loop passes, messages, block residuals,
-  dynamic/static convs, relative-bias sink attention), chunked prefill + single-token decode.
-- Parity: every visit within transformers' own bf16 noise floor on a tiny random model, across chunked
-  prefill, decode, GPU-mirror and host-page tiers (`tests/test_vs_hf.py`); deliberate bugs fail it.
-- Experts kept in stored NVFP4/MXFP8; Triton GEMV/dequant bit-identical to transformers' dequant.
-- Global KV: host pinned page pool (bf16, 4096-token pages) + per-sequence GPU mirror; decode attention
-  over host pages in C++/OpenMP (22 GB/s), prefill streams host pages to the GPU.
-- Weights: 8.5 GiB on cuda:1 (layers 0-12 + head), 8.3 GiB on cuda:0 (13-23); embedding in host RAM.
+## Status (2026-11-27)
+Done and verified on the PC:
+- Engine in PyTorch + Triton + C++ (`inkling/`); HF parity within the bf16 noise floor (`tests/test_vs_hf.py`).
+- Experts in stored NVFP4/MXFP8: decode GEMV and prefill grouped GEMM decode in-kernel (tested vs dequant).
+- Host KV pool int8, 2,002,944 tokens (31.5 GiB pinned), shared by 4 slots; GPU mirror 16K/slot.
+- CUDA-graph decode, FlexAttention prefill (near + far segments), stacked attention projections.
+- OpenAI server (`scripts/serve.sh`): chat, streaming, tool calls, 4 concurrent streams.
 
-Measured (single stream, greedy):
-| case | prefill | decode |
-|---|---|---|
-| 23-token prompt | - | 6.2 tok/s |
-| 16K, 8K on GPU / 8K host | 318 tok/s | 2.8 tok/s (torch CPU attn) |
-| 57.6K, 4K GPU / 53K host, passkey at 50% retrieved | 262 tok/s | 3.5 tok/s |
+Gates (server, 2M pool, `bench/gates.py`):
+| gate | result |
+|---|---|
+| chat + streaming | pass |
+| tool call (get_weather Paris) | pass |
+| needle 35K, keys at 50% / 95% | pass, 105 s |
+| soak 4 x 35K concurrent, own passkey each | pass, 421 s wall, pool freed |
+| needle 273K, keys at 50% / 95% | pass, 861 s (~317 tok/s prefill) |
 
-Decode is CPU-launch bound (profile: ~55 ms GPU work per token, the rest Python/launch overhead).
+Bench (short context, `bench/PLAN.md`): c1 20.1, c2 27.9, c4 35.2 tok/s aggregate; prefill 532 tok/s (2K),
+518 tok/s (16K). Start: c1 5.9, c4 13.5, prefill 408 / 325.
 
-Next:
-1. int8 host KV (2M pool needs it: bf16 = 64 GB, int8 ~34 GB).
-2. CUDA graphs for decode (per-device segments; host attention between them).
-3. 4-slot scheduler with batched decode + OpenAI server + llama-swap entry.
-4. Prefill at long context: bigger chunks to amortize host-page streaming; Triton flash kernel.
+Not measured: a full 1M-token request (prefill extrapolates to >1 h), decode speed at >256K.
+Next: llama-swap entry (`docs/llama-swap.md`, needs approval), decode GEMV at ~100 of 330 GB/s.
 
 ## Risks
 - Speed at long context is set by DDR4 bandwidth; no way around it on this box.
