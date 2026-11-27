@@ -26,10 +26,9 @@ def fused(f):
     def call(*a, **k):
         if "fn" not in state:
             if os.environ.get("INKLING_COMPILE", "0") == "1":
-                import torch._dynamo
-                torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 256)
-                torch._dynamo.config.accumulated_cache_size_limit = max(
-                    torch._dynamo.config.accumulated_cache_size_limit, 4096)
+                from torch import _dynamo
+                _dynamo.config.cache_size_limit = max(_dynamo.config.cache_size_limit, 256)
+                _dynamo.config.accumulated_cache_size_limit = max(_dynamo.config.accumulated_cache_size_limit, 4096)
                 state["fn"] = torch.compile(f, dynamic=False)
             else:
                 state["fn"] = f
