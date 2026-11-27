@@ -19,7 +19,8 @@ F32 = torch.float32
 
 def fused(f):
     """torch.compile the tensor-only helper when INKLING_COMPILE=1 (decided at first call, so bench/serve env
-    applies). Fixed shapes per call site; helpers are shared by all visits, so each compiles a few times."""
+    applies), for decode-sized calls only (first arg <= 16 rows). Shapes are fixed per slot count; helpers are
+    shared by all visits, so each compiles a few times."""
     state = {}
 
     def call(*a, **k):
@@ -32,6 +33,8 @@ def fused(f):
                 state["fn"] = torch.compile(f, dynamic=False)
             else:
                 state["fn"] = f
+        if a and isinstance(a[0], torch.Tensor) and a[0].dim() and a[0].shape[0] > 16:
+            return f(*a, **k)         # prefill chunks stay eager: no recompiles per prompt length
         return state["fn"](*a, **k)
     call.__wrapped__ = f
     call.__name__ = f.__name__
