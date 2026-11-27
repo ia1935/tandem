@@ -5,6 +5,8 @@
 #include <omp.h>
 
 #include <cmath>
+#include <cstdlib>
+#include <type_traits>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -35,6 +37,82 @@ inline void load_row<int8_t>(const int8_t* p, const float* s, size_t idx, int hd
     for (int d = 0; d < hd; d++) f[d] = static_cast<float>(r[d]) * sc;
 }
 
+#ifdef __AVX2__
+#include <immintrin.h>
+
+static inline __m256 cvt8(const int8_t* p) {
+    return _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p))));
+}
+
+static inline float hsum(__m256 v) {
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_movehdup_ps(s));
+    return _mm_cvtss_f32(s);
+}
+
+// int8 K/V, R = 3 query rows (24 heads / 8 KV heads), head_dim 128: one key segment [lo, hi) of one KV head,
+// AVX2. Integer -> float once per element, all three rows per load; scales applied per token (K) or folded
+// into the probabilities (V). Updates (m, l, acc) for the 3 rows in place.
+static void seg_i8_r3(const float* q, const int8_t* K, const int8_t* V, const float* Ks, const float* Vs, size_t row0,
+                      int lo, int hi, float sc, float* m, float* l, float* acc) {
+    constexpr int B = 64, HD = 128, R = 3;
+    const float NEG = -std::numeric_limits<float>::infinity();
+    alignas(32) float p[R][B], pv[R][B];
+    for (int s0 = lo; s0 < hi; s0 += B) {
+        const int n = std::min(B, hi - s0);
+        for (int j = 0; j < n; j++) {
+            const int8_t* kr = K + (row0 + s0 + j) * HD;
+            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps();
+            for (int d = 0; d < HD; d += 8) {
+                const __m256 kf = cvt8(kr + d);
+                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + d), kf, a0);
+                a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q + HD + d), kf, a1);
+                a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q + 2 * HD + d), kf, a2);
+            }
+            const float ks = Ks[row0 + s0 + j] * sc;
+            p[0][j] = hsum(a0) * ks;
+            p[1][j] = hsum(a1) * ks;
+            p[2][j] = hsum(a2) * ks;
+        }
+        for (int r = 0; r < R; r++) {
+            float bm = NEG;
+            for (int j = 0; j < n; j++) bm = std::max(bm, p[r][j]);
+            const float nm = std::max(m[r], bm);
+            const float c = (m[r] == NEG) ? 0.f : std::exp(m[r] - nm);
+            m[r] = nm;
+            float sum = 0.f;
+            for (int j = 0; j < n; j++) {
+                const float e = std::exp(p[r][j] - nm);
+                sum += e;
+                pv[r][j] = e * Vs[row0 + s0 + j];
+            }
+            l[r] = l[r] * c + sum;
+            float* ar = acc + (size_t)r * HD;
+            for (int d = 0; d < HD; d++) ar[d] *= c;
+        }
+        for (int d = 0; d < HD; d += 8) {
+            __m256 a0 = _mm256_loadu_ps(acc + d), a1 = _mm256_loadu_ps(acc + HD + d),
+                   a2 = _mm256_loadu_ps(acc + 2 * HD + d);
+            for (int j = 0; j < n; j++) {
+                const __m256 vf = cvt8(V + (row0 + s0 + j) * HD + d);
+                a0 = _mm256_fmadd_ps(_mm256_set1_ps(pv[0][j]), vf, a0);
+                a1 = _mm256_fmadd_ps(_mm256_set1_ps(pv[1][j]), vf, a1);
+                a2 = _mm256_fmadd_ps(_mm256_set1_ps(pv[2][j]), vf, a2);
+            }
+            _mm256_storeu_ps(acc + d, a0);
+            _mm256_storeu_ps(acc + HD + d, a1);
+            _mm256_storeu_ps(acc + 2 * HD + d, a2);
+        }
+    }
+}
+#endif
+
+static bool simd_on() {      // INKLING_CPU_SIMD=1: AVX2 int8 path (read once)
+    static const bool on = [] { const char* e = std::getenv("INKLING_CPU_SIMD"); return e && e[0] == '1'; }();
+    return on;
+}
+
 // Partial (m, l, acc) over `segs` for q [nkv, R, hd] fp32, written to om/ol/oa (om = -inf, ol = oa = 0 first).
 template <typename KT>
 static void attn_core(const float* qp, int nkv, int R, int hd, const KT* Kp, const KT* Vp, const float* Ksp,
@@ -54,6 +132,14 @@ static void attn_core(const float* qp, int nkv, int R, int hd, const KT* Kp, con
         float* m = &M[(size_t)t * R];
         float* l = &L[(size_t)t * R];
         float* acc = &A[(size_t)t * R * hd];
+#ifdef __AVX2__
+        if constexpr (std::is_same_v<KT, int8_t>) {
+            if (R == 3 && hd == 128 && simd_on()) {
+                seg_i8_r3(qh, Kp, Vp, Ksp, Vsp, row0, sg.lo, sg.hi, sc, m, l, acc);
+                continue;
+            }
+        }
+#endif
         constexpr int B = 64;
         std::vector<float> logit((size_t)R * B), f(hd);
         for (int s0 = sg.lo; s0 < sg.hi; s0 += B) {
