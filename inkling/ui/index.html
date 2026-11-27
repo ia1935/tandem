@@ -1,0 +1,507 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Inkling 2 Mini</title>
+<style>
+:root{
+  --bg:#0f0f0e; --panel:#161614; --panel2:#1c1c19; --line:#2a2925; --line2:#36342f;
+  --ink:#ecebe6; --muted:#9b978c; --faint:#6d6a61;
+  --accent:#e6b45a; --accent-ink:#1a1405; --accent-soft:rgba(230,180,90,.12);
+  --ok:#7fbf7f; --warn:#e6b45a; --bad:#e07a6a; --pre:#c79a4a; --dec:#8fc59a;
+  --r:10px; --r-sm:7px;
+  --sans:"IBM Plex Sans","Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  --mono:"IBM Plex Mono","JetBrains Mono",ui-monospace,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font:14.5px/1.55 var(--sans);-webkit-font-smoothing:antialiased}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.num{font-family:var(--mono);font-variant-numeric:tabular-nums}
+
+/* ---------- shell ---------- */
+.app{display:grid;grid-template-columns:248px 1fr 280px;height:100vh}
+.app.monitor{grid-template-columns:248px 1fr}
+.app.monitor .rail{display:none}
+@media (max-width:1100px){.app{grid-template-columns:220px 1fr}.rail{display:none}}
+@media (max-width:760px){.app{grid-template-columns:1fr}.side{display:none}.side.open{display:flex;position:fixed;inset:0 30% 0 0;z-index:20}}
+
+.side{display:flex;flex-direction:column;background:var(--panel);border-right:1px solid var(--line);min-height:0}
+.brand{padding:18px 16px 14px;display:flex;align-items:baseline;gap:8px}
+.brand b{font-size:15px;letter-spacing:.2px}
+.brand span{color:var(--faint);font-size:12px}
+.views{display:flex;gap:4px;padding:0 12px 12px}
+.views button{flex:1;padding:7px 0;border:1px solid var(--line);background:transparent;border-radius:var(--r-sm);color:var(--muted);font-size:13px}
+.views button.on{background:var(--panel2);color:var(--ink);border-color:var(--line2)}
+.newchat{margin:0 12px 10px;padding:9px 12px;border-radius:var(--r-sm);border:1px solid var(--line2);background:var(--panel2);text-align:left;font-size:13.5px}
+.newchat:hover{border-color:var(--accent)}
+.convs{flex:1;overflow:auto;padding:4px 8px 12px}
+.conv{display:flex;align-items:center;gap:6px;padding:8px 10px;border-radius:var(--r-sm);color:var(--muted);font-size:13.5px;cursor:pointer}
+.conv:hover{background:var(--panel2);color:var(--ink)}
+.conv.on{background:var(--panel2);color:var(--ink)}
+.conv .t{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.conv .x{opacity:0;border:0;background:none;color:var(--faint);padding:0 2px}
+.conv:hover .x{opacity:1}
+.side .foot{border-top:1px solid var(--line);padding:12px 16px;font-size:12px;color:var(--faint)}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--faint);margin-right:6px;vertical-align:1px}
+.dot.ok{background:var(--ok)}.dot.bad{background:var(--bad)}
+
+/* ---------- chat ---------- */
+.main{display:flex;flex-direction:column;min-width:0;min-height:0}
+.topbar{display:flex;align-items:center;gap:10px;padding:12px 20px;border-bottom:1px solid var(--line);min-height:52px}
+.topbar .title{font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1}
+.menu{display:none;border:1px solid var(--line);background:none;border-radius:var(--r-sm);padding:4px 9px}
+@media (max-width:760px){.menu{display:block}}
+.chip{border:1px solid var(--line);background:transparent;border-radius:999px;padding:4px 11px;font-size:12.5px;color:var(--muted)}
+.chip:hover{color:var(--ink);border-color:var(--line2)}
+.scroll{flex:1;overflow:auto}
+.thread{max-width:780px;margin:0 auto;padding:28px 24px 40px}
+.empty{max-width:520px;margin:12vh auto 0;padding:0 24px;color:var(--muted)}
+.empty h2{color:var(--ink);font-weight:500;font-size:22px;margin:0 0 6px}
+.empty p{margin:0 0 18px}
+.starters{display:grid;gap:8px}
+.starters button{text-align:left;padding:11px 14px;border:1px solid var(--line);background:var(--panel);border-radius:var(--r);color:var(--ink)}
+.starters button:hover{border-color:var(--line2);background:var(--panel2)}
+
+.msg{margin:0 0 26px}
+.msg.user{display:flex;justify-content:flex-end}
+.msg.user .body{background:var(--panel2);border:1px solid var(--line);border-radius:14px 14px 4px 14px;padding:10px 14px;max-width:85%;white-space:pre-wrap;word-wrap:break-word}
+.msg.bot .body{word-wrap:break-word}
+.body p{margin:0 0 .75em}.body p:last-child{margin-bottom:0}
+.body h1,.body h2,.body h3{font-size:1.05em;margin:1.1em 0 .4em;font-weight:600}
+.body ul,.body ol{margin:0 0 .75em;padding-left:1.4em}
+.body li{margin:.2em 0}
+.body code{font-family:var(--mono);font-size:.9em;background:var(--panel2);border:1px solid var(--line);border-radius:5px;padding:.05em .35em}
+.body pre{background:#121210;border:1px solid var(--line);border-radius:var(--r-sm);padding:12px 14px;overflow:auto;margin:0 0 .9em;position:relative}
+.body pre code{background:none;border:0;padding:0;font-size:13px;line-height:1.5}
+.body pre .copy{position:absolute;top:6px;right:6px;font-size:11.5px;padding:2px 8px;border-radius:5px;border:1px solid var(--line2);background:var(--panel2);color:var(--muted);opacity:0}
+.body pre:hover .copy{opacity:1}
+.body a{color:var(--accent)}
+.body blockquote{margin:0 0 .8em;padding-left:12px;border-left:2px solid var(--line2);color:var(--muted)}
+.think{margin:0 0 10px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--panel)}
+.think summary{cursor:pointer;list-style:none;padding:7px 12px;color:var(--muted);font-size:13px;display:flex;gap:8px;align-items:center}
+.think summary::-webkit-details-marker{display:none}
+.think summary::before{content:"›";display:inline-block;transition:transform .15s}
+.think[open] summary::before{transform:rotate(90deg)}
+.think .tx{padding:0 12px 10px;color:var(--muted);font-size:13.5px;white-space:pre-wrap}
+.meta{margin-top:8px;font-size:12px;color:var(--faint);display:flex;flex-wrap:wrap;gap:4px 14px}
+.meta b{color:var(--muted);font-weight:500}
+.err{color:var(--bad)}
+.cursor::after{content:"";display:inline-block;width:7px;height:1.05em;background:var(--accent);vertical-align:-2px;margin-left:2px;animation:blink 1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+@media (prefers-reduced-motion:reduce){.cursor::after{animation:none}}
+
+.composer{padding:10px 20px 18px}
+.box{max-width:780px;margin:0 auto;border:1px solid var(--line2);background:var(--panel);border-radius:14px;padding:10px 10px 8px 14px}
+.box:focus-within{border-color:#4a463d}
+.box textarea{width:100%;resize:none;border:0;outline:0;background:transparent;max-height:240px;min-height:26px;line-height:1.5;padding:4px 0}
+.row{display:flex;align-items:center;gap:8px;margin-top:6px}
+.row .sp{flex:1}
+.sel{background:var(--panel2);border:1px solid var(--line);border-radius:999px;padding:3px 10px;font-size:12.5px;color:var(--muted)}
+.send{border:0;border-radius:9px;padding:7px 14px;background:var(--accent);color:var(--accent-ink);font-weight:600;font-size:13px}
+.send:disabled{opacity:.35;cursor:default}
+.send.stop{background:var(--panel2);color:var(--ink);border:1px solid var(--line2)}
+.hint{max-width:780px;margin:6px auto 0;font-size:11.5px;color:var(--faint);text-align:center}
+
+/* settings drawer */
+.drawer{position:fixed;right:0;top:0;bottom:0;width:340px;background:var(--panel);border-left:1px solid var(--line);transform:translateX(100%);transition:transform .18s ease;z-index:30;padding:18px;overflow:auto}
+.drawer.open{transform:none}
+.drawer h3{margin:0 0 14px;font-size:15px;font-weight:600;display:flex;justify-content:space-between}
+.field{margin:0 0 16px}
+.field label{display:block;font-size:12.5px;color:var(--muted);margin:0 0 6px}
+.field textarea,.field input[type=number],.field select{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:var(--r-sm);padding:8px 10px}
+.field textarea{min-height:110px;resize:vertical}
+.field .inline{display:flex;gap:10px;align-items:center}
+.field input[type=range]{flex:1;accent-color:var(--accent)}
+.field small{color:var(--faint);font-size:12px}
+
+/* ---------- right rail (live) ---------- */
+.rail{border-left:1px solid var(--line);background:var(--panel);padding:16px;overflow:auto;display:flex;flex-direction:column;gap:18px}
+.rail h4,.mon h4{margin:0 0 8px;font-size:11.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--faint);font-weight:600}
+.big{font-size:26px;font-weight:500;letter-spacing:-.3px}
+.big small{font-size:13px;color:var(--muted);font-weight:400;margin-left:4px}
+.spark{display:block;width:100%;height:38px;margin-top:6px}
+.kv{display:grid;grid-template-columns:1fr auto;gap:5px 10px;font-size:13px}
+.kv span:nth-child(odd){color:var(--muted)}
+.bar{height:5px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:5px}
+.bar i{display:block;height:100%;background:var(--accent)}
+.bar.dim i{background:#8b8577}
+
+/* ---------- monitor view ---------- */
+.mon{flex:1;overflow:auto;padding:22px 26px 40px}
+.mon .head{display:flex;align-items:baseline;gap:12px;margin:0 0 18px}
+.mon .head h2{margin:0;font-size:18px;font-weight:500}
+.mon .head span{color:var(--faint);font-size:12.5px}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border:1px solid var(--line);border-radius:var(--r);background:var(--panel);margin-bottom:22px}
+.stats>div{padding:14px 16px;border-right:1px solid var(--line)}
+.stats>div:last-child{border-right:0}
+@media (max-width:1000px){.stats{grid-template-columns:repeat(2,1fr)}.stats>div:nth-child(2){border-right:0}.stats>div:nth-child(-n+2){border-bottom:1px solid var(--line)}}
+.split{display:grid;grid-template-columns:1fr 300px;gap:22px}
+@media (max-width:1200px){.split{grid-template-columns:1fr}}
+.card{border:1px solid var(--line);border-radius:var(--r);background:var(--panel);padding:14px 16px;margin-bottom:22px}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th{color:var(--faint);font-weight:500;text-align:right;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:6px 8px;border-bottom:1px solid #201f1c;text-align:right;white-space:nowrap;font-family:var(--mono);font-variant-numeric:tabular-nums}
+th:first-child,td:first-child,th:nth-child(2),td:nth-child(2),th:nth-child(3),td:nth-child(3){text-align:left}
+tr:last-child td{border-bottom:0}
+.tag{font-family:var(--sans);font-size:11.5px;padding:1px 7px;border-radius:999px;border:1px solid var(--line2);color:var(--muted)}
+.tag.prefill{color:var(--pre);border-color:#4d3c1e}.tag.decode{color:var(--dec);border-color:#2f4a35}
+.tag.queued{color:var(--muted)}.tag.cancelled,.tag.error{color:var(--bad);border-color:#5a2d27}.tag.length{color:var(--warn)}
+.none{color:var(--faint);font-size:13px;padding:6px 0}
+.logs{background:#0c0c0b;border:1px solid var(--line);border-radius:var(--r-sm);padding:10px 12px;height:320px;overflow:auto;font:12px/1.55 var(--mono);color:#b9b5aa;white-space:pre}
+.logs .l-done{color:var(--dec)}.logs .l-pre{color:var(--pre)}.logs .l-err{color:var(--bad)}.logs .l-st{color:var(--faint)}
+.tablewrap{overflow:auto}
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <aside class="side" id="side">
+    <div class="brand"><b>Inkling 2 Mini</b><span>NVFP4 · 2x3060</span></div>
+    <div class="views">
+      <button id="v-chat" class="on">Chat</button>
+      <button id="v-mon">Monitor</button>
+    </div>
+    <button class="newchat" id="newchat">+ New chat</button>
+    <div class="convs" id="convs"></div>
+    <div class="foot"><span class="dot" id="hdot"></span><span id="hstat">connecting…</span></div>
+  </aside>
+
+  <!-- chat view -->
+  <main class="main" id="chatview">
+    <div class="topbar">
+      <button class="menu" id="menu">☰</button>
+      <div class="title" id="ctitle">New chat</div>
+      <button class="chip" id="opensettings">Settings</button>
+    </div>
+    <div class="scroll" id="scroll"><div class="thread" id="thread"></div></div>
+    <div class="composer">
+      <div class="box">
+        <textarea id="input" rows="1" placeholder="Message Inkling…"></textarea>
+        <div class="row">
+          <select class="sel" id="effort" title="Reasoning effort">
+            <option value="none">Think: minimal</option><option value="low">Think: low</option>
+            <option value="medium">Think: medium</option><option value="high">Think: high</option>
+            <option value="xhigh">Think: max</option>
+          </select>
+          <span class="sp"></span>
+          <span class="num" id="live" style="font-size:12px;color:var(--faint)"></span>
+          <button class="send" id="send" disabled>Send</button>
+        </div>
+      </div>
+      <div class="hint">Enter to send · Shift+Enter for a new line · chats are stored in this browser</div>
+    </div>
+  </main>
+
+  <!-- monitor view -->
+  <main class="main" id="monview" hidden>
+    <div class="topbar"><button class="menu" id="menu2">☰</button><div class="title">Engine monitor</div><span class="num" id="mupd" style="font-size:12px;color:var(--faint)"></span></div>
+    <div class="mon">
+      <div class="stats">
+        <div><h4>Decode · all streams</h4><div class="big num" id="m-dec">–</div><canvas class="spark" id="sp-dec"></canvas></div>
+        <div><h4>Prefill</h4><div class="big num" id="m-pre">–</div><canvas class="spark" id="sp-pre"></canvas></div>
+        <div><h4>Streams</h4><div class="big num" id="m-str">–</div><div style="color:var(--muted);font-size:12.5px;margin-top:6px" id="m-wait"></div></div>
+        <div><h4>KV pool reserved</h4><div class="big num" id="m-pool">–</div><div class="bar"><i id="m-poolb" style="width:0"></i></div><div style="color:var(--muted);font-size:12.5px;margin-top:6px" id="m-poolt"></div></div>
+      </div>
+      <div class="split">
+        <div>
+          <div class="card"><h4>Active requests</h4><div class="tablewrap"><table id="t-act"></table></div></div>
+          <div class="card"><h4>Recent requests</h4><div class="tablewrap"><table id="t-rec"></table></div></div>
+          <div class="card"><h4>Server log</h4><div class="logs" id="logs"></div></div>
+        </div>
+        <div>
+          <div class="card"><h4>Hardware</h4><div id="m-hw"></div></div>
+          <div class="card"><h4>Engine</h4><div class="kv" id="m-cfg"></div></div>
+          <div class="card"><h4>Totals</h4><div class="kv" id="m-tot"></div></div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <aside class="rail" id="rail">
+    <div><h4>Decode · all streams</h4><div class="big num" id="r-dec">–</div><canvas class="spark" id="rs-dec"></canvas></div>
+    <div><h4>Prefill</h4><div class="big num" id="r-pre">–</div><canvas class="spark" id="rs-pre"></canvas></div>
+    <div><h4>Engine</h4><div class="kv" id="r-kv"></div></div>
+    <div><h4>GPUs</h4><div id="r-gpu"></div></div>
+  </aside>
+</div>
+
+<div class="drawer" id="drawer">
+  <h3>Settings <button class="chip" id="closesettings">Close</button></h3>
+  <div class="field"><label>System prompt</label><textarea id="s-sys" placeholder="Optional"></textarea></div>
+  <div class="field"><label>Temperature <span class="num" id="s-tv"></span></label>
+    <div class="inline"><input type="range" id="s-temp" min="0" max="1.5" step="0.05"></div></div>
+  <div class="field"><label>Top-p <span class="num" id="s-pv"></span></label>
+    <div class="inline"><input type="range" id="s-topp" min="0.1" max="1" step="0.05"></div></div>
+  <div class="field"><label>Max new tokens</label><input type="number" id="s-max" min="16" max="65536" step="16">
+    <small>Reasoning tokens count toward this limit.</small></div>
+  <div class="field"><label>Show reasoning</label>
+    <select id="s-showthink"><option value="collapsed">Collapsed</option><option value="open">Expanded</option><option value="hidden">Hidden</option></select></div>
+</div>
+
+<script>
+"use strict";
+// relative base so the page works under llama-swap's /upstream/<model>/ and on the engine port
+const BASE = location.pathname.endsWith("/") ? location.pathname : location.pathname + "/";
+const $ = id => document.getElementById(id);
+const esc = s => s.replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const f = (v, d = 1) => v == null || isNaN(v) ? "–" : Number(v).toFixed(d);
+
+// ---------------- settings ----------------
+const DEF = {sys: "", temp: 0.7, topp: 0.95, max: 4096, effort: "low", showthink: "collapsed"};
+const S = Object.assign({}, DEF, JSON.parse(localStorage.getItem("ink.settings") || "{}"));
+function saveS() { localStorage.setItem("ink.settings", JSON.stringify(S)); }
+function bindSettings() {
+  $("s-sys").value = S.sys; $("s-temp").value = S.temp; $("s-topp").value = S.topp; $("s-max").value = S.max;
+  $("s-showthink").value = S.showthink; $("effort").value = S.effort;
+  const upd = () => { $("s-tv").textContent = Number(S.temp).toFixed(2); $("s-pv").textContent = Number(S.topp).toFixed(2); };
+  upd();
+  $("s-sys").oninput = e => { S.sys = e.target.value; saveS(); };
+  $("s-temp").oninput = e => { S.temp = +e.target.value; upd(); saveS(); };
+  $("s-topp").oninput = e => { S.topp = +e.target.value; upd(); saveS(); };
+  $("s-max").onchange = e => { S.max = Math.max(16, +e.target.value || DEF.max); saveS(); };
+  $("s-showthink").onchange = e => { S.showthink = e.target.value; saveS(); render(); };
+  $("effort").onchange = e => { S.effort = e.target.value; saveS(); };
+  $("opensettings").onclick = () => $("drawer").classList.add("open");
+  $("closesettings").onclick = () => $("drawer").classList.remove("open");
+}
+
+// ---------------- conversations ----------------
+let convs = JSON.parse(localStorage.getItem("ink.convs") || "[]");
+let cur = localStorage.getItem("ink.cur");
+function save() { localStorage.setItem("ink.convs", JSON.stringify(convs.slice(0, 100))); localStorage.setItem("ink.cur", cur || ""); }
+function conv() { return convs.find(c => c.id === cur); }
+function newConv() { const c = {id: Math.random().toString(36).slice(2), title: "New chat", msgs: [], t: Date.now()}; convs.unshift(c); cur = c.id; save(); return c; }
+function listConvs() {
+  $("convs").innerHTML = convs.map(c => `<div class="conv ${c.id === cur ? "on" : ""}" data-id="${c.id}"><span class="t">${esc(c.title)}</span><button class="x" data-del="${c.id}" title="Delete">×</button></div>`).join("");
+}
+$("convs").onclick = e => {
+  const del = e.target.dataset.del;
+  if (del) { convs = convs.filter(c => c.id !== del); if (cur === del) cur = convs[0]?.id || null; save(); listConvs(); render(); return; }
+  const el = e.target.closest(".conv"); if (!el || busy) return;
+  cur = el.dataset.id; save(); listConvs(); render(); $("side").classList.remove("open");
+};
+$("newchat").onclick = () => { if (busy) return; cur = null; save(); listConvs(); render(); $("input").focus(); $("side").classList.remove("open"); };
+
+// ---------------- markdown (escape first, then a small safe subset) ----------------
+function md(src) {
+  const blocks = [];
+  src = src.replace(/```([\w+-]*)\n?([\s\S]*?)(```|$)/g, (_, lang, code) => { blocks.push(code.replace(/\n$/, "")); return `\u0000${blocks.length - 1}\u0000`; });
+  let h = esc(src);
+  h = h.replace(/`([^`\n]+)`/g, "<code>$1</code>")
+       .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
+       .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<i>$2</i>")
+       .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  const out = []; let list = null;
+  const close = () => { if (list) { out.push(`</${list}>`); list = null; } };
+  let para = [];
+  const flush = () => { if (para.length) { out.push("<p>" + para.join("<br>") + "</p>"); para = []; } };
+  for (const line of h.split("\n")) {
+    let m;
+    if (/^\u0000\d+\u0000$/.test(line.trim())) { flush(); close(); out.push(line.trim()); continue; }
+    if ((m = line.match(/^(#{1,3})\s+(.*)/))) { flush(); close(); out.push(`<h${m[1].length}>${m[2]}</h${m[1].length}>`); continue; }
+    if ((m = line.match(/^\s*[-*]\s+(.*)/))) { flush(); if (list !== "ul") { close(); out.push("<ul>"); list = "ul"; } out.push(`<li>${m[1]}</li>`); continue; }
+    if ((m = line.match(/^\s*\d+[.)]\s+(.*)/))) { flush(); if (list !== "ol") { close(); out.push("<ol>"); list = "ol"; } out.push(`<li>${m[1]}</li>`); continue; }
+    if ((m = line.match(/^&gt;\s?(.*)/))) { flush(); close(); out.push(`<blockquote>${m[1]}</blockquote>`); continue; }
+    if (!line.trim()) { flush(); close(); continue; }
+    close(); para.push(line);
+  }
+  flush(); close();
+  return out.join("").replace(/\u0000(\d+)\u0000/g, (_, i) => `<pre><button class="copy">Copy</button><code>${esc(blocks[+i])}</code></pre>`);
+}
+$("thread").addEventListener("click", e => {
+  if (!e.target.classList.contains("copy")) return;
+  navigator.clipboard?.writeText(e.target.nextElementSibling.textContent);
+  e.target.textContent = "Copied"; setTimeout(() => e.target.textContent = "Copy", 1200);
+});
+
+// ---------------- rendering ----------------
+const STARTERS = ["Explain how a looped transformer differs from a normal one, briefly.",
+                  "Write a Python function that merges overlapping intervals, with a short test.",
+                  "Give me three questions to ask when interviewing for an inference-engine role."];
+function metaHtml(m) {
+  if (!m.stats) return "";
+  const s = m.stats, p = [];
+  if (s.decode_tps) p.push(`<span><b class="num">${f(s.decode_tps)}</b> tok/s</span>`);
+  if (s.completion_tokens != null) p.push(`<span class="num">${s.completion_tokens} tokens</span>`);
+  if (s.ttft != null) p.push(`<span>first token <span class="num">${f(s.ttft, 2)}s</span></span>`);
+  if (s.prompt_tokens != null) p.push(`<span>prompt <span class="num">${s.prompt_tokens}</span>${s.prompt_tps ? ` @ <span class="num">${f(s.prompt_tps, 0)}</span> tok/s` : ""}</span>`);
+  if (s.finish && s.finish !== "stop") p.push(`<span>${esc(s.finish)}</span>`);
+  return `<div class="meta">${p.join("")}</div>`;
+}
+function msgHtml(m, live) {
+  if (m.role === "user") return `<div class="msg user"><div class="body">${esc(m.content)}</div></div>`;
+  let h = "";
+  if (m.reasoning && S.showthink !== "hidden") {
+    const open = S.showthink === "open" || (live && !m.content);
+    const words = m.reasoning.trim().split(/\s+/).length;
+    h += `<details class="think" ${open ? "open" : ""}><summary>${live && !m.content ? "Thinking…" : `Thought · ${words} words`}</summary><div class="tx">${esc(m.reasoning.trim())}</div></details>`;
+  }
+  const body = m.content ? md(m.content) : "";
+  h += `<div class="body ${live ? "cursor" : ""}">${body}</div>`;
+  if (m.error) h += `<div class="meta err">${esc(m.error)}</div>`;
+  h += metaHtml(m);
+  return `<div class="msg bot">${h}</div>`;
+}
+function render(live) {
+  const c = conv();
+  $("ctitle").textContent = c ? c.title : "New chat";
+  if (!c || !c.msgs.length) {
+    $("thread").innerHTML = `<div class="empty"><h2>Inkling 2 Mini</h2><p>Running locally on the custom engine: 4 streams, 2M-token shared context pool.</p><div class="starters">${STARTERS.map(s => `<button>${esc(s)}</button>`).join("")}</div></div>`;
+    $("thread").querySelectorAll(".starters button").forEach(b => b.onclick = () => { $("input").value = b.textContent; grow(); send(); });
+    return;
+  }
+  $("thread").innerHTML = c.msgs.map((m, i) => msgHtml(m, live && i === c.msgs.length - 1)).join("");
+}
+function nearBottom() { const s = $("scroll"); return s.scrollHeight - s.scrollTop - s.clientHeight < 120; }
+function toBottom() { const s = $("scroll"); s.scrollTop = s.scrollHeight; }
+
+// ---------------- sending (streamed) ----------------
+let busy = false, ctl = null;
+const input = $("input");
+function grow() { input.style.height = "auto"; input.style.height = Math.min(240, input.scrollHeight) + "px"; $("send").disabled = !busy && !input.value.trim(); }
+input.oninput = grow;
+input.onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!busy) send(); } };
+$("send").onclick = () => busy ? ctl?.abort() : send();
+
+async function send() {
+  const text = input.value.trim(); if (!text || busy) return;
+  let c = conv() || newConv();
+  if (!c.msgs.length) c.title = text.slice(0, 48);
+  c.msgs.push({role: "user", content: text});
+  const m = {role: "assistant", content: "", reasoning: ""};
+  c.msgs.push(m); c.t = Date.now(); save(); listConvs();
+  input.value = ""; grow();
+  busy = true; $("send").textContent = "Stop"; $("send").classList.add("stop"); $("send").disabled = false;
+  render(true); toBottom();
+  const msgs = [];
+  if (S.sys.trim()) msgs.push({role: "system", content: S.sys.trim()});
+  for (const x of c.msgs.slice(0, -1)) msgs.push(x.role === "user" ? {role: "user", content: x.content} : {role: "assistant", content: x.content || ""});
+  ctl = new AbortController();
+  const t0 = performance.now(); let tFirst = null, nTok = 0, last = 0;
+  try {
+    const r = await fetch(BASE + "v1/chat/completions", {method: "POST", signal: ctl.signal, headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({model: "inkling-2m", messages: msgs, stream: true, stream_options: {include_usage: true},
+                            temperature: S.temp, top_p: S.topp, max_tokens: S.max, reasoning_effort: S.effort})});
+    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error?.message || `HTTP ${r.status}`); }
+    const rd = r.body.getReader(), dec = new TextDecoder(); let buf = "";
+    for (;;) {
+      const {value, done} = await rd.read(); if (done) break;
+      buf += dec.decode(value, {stream: true});
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const ev = buf.slice(0, i); buf = buf.slice(i + 2);
+        for (const line of ev.split("\n")) {
+          if (!line.startsWith("data:")) continue;
+          const d = line.slice(5).trim(); if (d === "[DONE]") continue;
+          const j = JSON.parse(d);
+          const ch = j.choices?.[0];
+          if (ch?.delta) {
+            if (ch.delta.reasoning_content || ch.delta.content) { tFirst ??= performance.now(); nTok++; }
+            m.reasoning += ch.delta.reasoning_content || "";
+            m.content += ch.delta.content || "";
+            if (ch.finish_reason) m.finish = ch.finish_reason;
+          }
+          if (j.timings) m.timings = j.timings;
+          if (j.usage) m.usage = j.usage;
+        }
+      }
+      const now = performance.now();
+      if (now - last > 50) {
+        last = now; const stick = nearBottom(); render(true); if (stick) toBottom();
+        if (tFirst) $("live").textContent = `${f((nTok - 1) / Math.max(.001, (now - tFirst) / 1000))} tok/s`;
+      }
+    }
+  } catch (e) {
+    if (e.name !== "AbortError") m.error = String(e.message || e); else m.finish = "stopped";
+  }
+  const t = m.timings || {}, u = m.usage || {};
+  m.stats = {decode_tps: t.predicted_per_second ?? (tFirst && nTok > 1 ? (nTok - 1) / ((performance.now() - tFirst) / 1000) : null),
+             completion_tokens: u.completion_tokens ?? t.predicted_n, prompt_tokens: u.prompt_tokens ?? t.prompt_n,
+             prompt_tps: t.prompt_per_second, ttft: tFirst ? (tFirst - t0) / 1000 : null, finish: m.finish};
+  busy = false; ctl = null; $("send").textContent = "Send"; $("send").classList.remove("stop"); $("live").textContent = "";
+  save(); const stick = nearBottom(); render(false); if (stick) toBottom(); grow(); input.focus();
+}
+
+// ---------------- views ----------------
+function view(v) {
+  $("chatview").hidden = v !== "chat"; $("monview").hidden = v !== "mon";
+  $("app").classList.toggle("monitor", v === "mon");
+  $("v-chat").classList.toggle("on", v === "chat"); $("v-mon").classList.toggle("on", v === "mon");
+  localStorage.setItem("ink.view", v); $("side").classList.remove("open");
+}
+$("v-chat").onclick = () => view("chat"); $("v-mon").onclick = () => view("mon");
+$("menu").onclick = $("menu2").onclick = () => $("side").classList.toggle("open");
+
+// ---------------- live stats ----------------
+const H = {p: [], d: []};
+function spark(id, a, col) {
+  const c = $(id); if (!c || !c.offsetParent) return;
+  const w = c.width = c.clientWidth * devicePixelRatio, h = c.height = 38 * devicePixelRatio, x = c.getContext("2d");
+  const m = Math.max(1, ...a); x.lineWidth = 1.5 * devicePixelRatio; x.strokeStyle = col; x.beginPath();
+  a.forEach((v, i) => { const X = i * w / 119, Y = h - 2 - v / m * (h - 6); i ? x.lineTo(X, Y) : x.moveTo(X, Y); });
+  x.stroke();
+  x.lineTo((a.length - 1) * w / 119, h); x.lineTo(0, h); x.closePath(); x.globalAlpha = .08; x.fillStyle = col; x.fill();
+}
+const COLS = [["request", r => esc(r.id)], ["client", r => esc(r.client || "-")], ["state", r => `<span class="tag ${r.phase}">${r.phase}</span>`],
+  ["slot", r => r.slot ?? "–"], ["prompt", r => r.phase === "prefill" ? `${r.prefilled}/${r.prompt}` : r.prompt],
+  ["gen", r => `${r.generated}/${r.max_tokens}`], ["queue s", r => f(r.queue_s, 2)], ["ttft s", r => f(r.ttft_s, 2)],
+  ["prefill tok/s", r => f(r.prefill_tps, 0)], ["decode tok/s", r => f(r.decode_tps)], ["time s", r => f(r.elapsed_s, 1)], ["started", r => r.started]];
+function table(id, rows) {
+  $(id).innerHTML = rows.length ? `<tr>${COLS.map(c => `<th>${c[0]}</th>`).join("")}</tr>` +
+    rows.map(r => `<tr>${COLS.map(c => `<td>${c[1](r)}</td>`).join("")}</tr>`).join("") : `<tr><td class="none">none</td></tr>`;
+}
+function gpuHtml(g) {
+  return g.map(x => `<div style="margin-bottom:10px"><div class="kv"><span>${esc(x.device)} ${esc(x.name.replace("NVIDIA GeForce ", ""))}</span><span class="num">${x.used_gib.toFixed(1)} / ${x.total_gib.toFixed(1)} GiB</span></div><div class="bar dim"><i style="width:${100 * x.used_gib / x.total_gib}%"></i></div></div>`).join("");
+}
+let lastLog = "";
+async function tick() {
+  let s;
+  try { s = await (await fetch(BASE + "stats", {cache: "no-store"})).json(); }
+  catch (e) { $("hdot").className = "dot bad"; $("hstat").textContent = "engine unreachable"; return; }
+  $("hdot").className = "dot ok";
+  $("hstat").textContent = `${s.slots_busy}/${s.config.slots} streams busy · up ${Math.floor(s.uptime_s / 60)} min`;
+  H.p.push(s.rates.prefill_tps); H.d.push(s.rates.decode_tps); if (H.p.length > 120) { H.p.shift(); H.d.shift(); }
+  const dec = `${f(s.rates.decode_tps)}<small>tok/s</small>`, pre = `${f(s.rates.prefill_tps, 0)}<small>tok/s</small>`;
+  const pr = s.pool.reserved_pages / s.pool.pages;
+  // rail
+  $("r-dec").innerHTML = dec; $("r-pre").innerHTML = pre;
+  spark("rs-dec", H.d, "#8fc59a"); spark("rs-pre", H.p, "#c79a4a");
+  $("r-kv").innerHTML = `<span>streams</span><span class="num">${s.slots_busy} / ${s.config.slots}</span><span>waiting</span><span class="num">${s.waiting}</span>` +
+    `<span>KV pool</span><span class="num">${(pr * 100).toFixed(1)}%</span><span>context pool</span><span class="num">${(s.config.pool_tokens / 1e6).toFixed(2)}M</span>`;
+  $("r-gpu").innerHTML = gpuHtml(s.gpus);
+  // monitor
+  if ($("monview").hidden) return;
+  $("mupd").textContent = new Date().toLocaleTimeString();
+  $("m-dec").innerHTML = dec; $("m-pre").innerHTML = pre;
+  spark("sp-dec", H.d, "#8fc59a"); spark("sp-pre", H.p, "#c79a4a");
+  $("m-str").innerHTML = `${s.slots_busy}<small>/ ${s.config.slots} busy</small>`; $("m-wait").textContent = `${s.waiting} waiting`;
+  $("m-pool").innerHTML = `${(pr * 100).toFixed(1)}<small>%</small>`; $("m-poolb").style.width = (pr * 100) + "%";
+  $("m-poolt").textContent = `${(s.pool.free_tokens / 1e6).toFixed(2)}M of ${(s.config.pool_tokens / 1e6).toFixed(2)}M tokens free`;
+  table("t-act", s.active); table("t-rec", s.recent);
+  const ram = s.ram_gib.MemTotal ? `<div style="margin-top:4px"><div class="kv"><span>System RAM</span><span class="num">${(s.ram_gib.MemTotal - s.ram_gib.MemAvailable).toFixed(1)} / ${s.ram_gib.MemTotal.toFixed(1)} GiB</span></div><div class="bar dim"><i style="width:${100 * (1 - s.ram_gib.MemAvailable / s.ram_gib.MemTotal)}%"></i></div></div>` : "";
+  $("m-hw").innerHTML = gpuHtml(s.gpus) + ram;
+  const c = s.config;
+  $("m-cfg").innerHTML = [["slots", c.slots], ["context pool", `${(c.pool_tokens / 1e6).toFixed(2)}M tok`], ["KV dtype", c.kv], ["GPU window", `${c.gpu_ctx} tok`],
+    ["prefill chunk", c.chunk], ["CUDA graphs", c.graphs ? "on" : "off"], ["max context", `${(c.max_model_len / 1024).toFixed(0)}K`], ["uptime", `${Math.floor(s.uptime_s / 60)} min`]]
+    .map(([k, v]) => `<span>${k}</span><span class="num">${v}</span>`).join("");
+  const t = s.totals;
+  $("m-tot").innerHTML = [["requests", t.requests], ["prompt tokens", t.prompt_tokens], ["generated", t.generated_tokens], ["errors", t.errors]]
+    .map(([k, v]) => `<span>${k}</span><span class="num">${v}</span>`).join("");
+  const L = $("logs"), joined = s.logs.join("\n");
+  if (joined !== lastLog) {
+    lastLog = joined;
+    const stick = L.scrollTop + L.clientHeight >= L.scrollHeight - 8;
+    L.innerHTML = s.logs.map(l => { const e = esc(l); const cls = / done /.test(l) ? "l-done" : / prefill /.test(l) ? "l-pre" : /error/.test(l) ? "l-err" : / status /.test(l) ? "l-st" : ""; return cls ? `<span class="${cls}">${e}</span>` : e; }).join("\n");
+    if (stick) L.scrollTop = L.scrollHeight;
+  }
+}
+
+bindSettings(); listConvs(); render(); grow();
+view(localStorage.getItem("ink.view") || "chat");
+tick(); setInterval(tick, 1000);
+</script>
+</body>
+</html>

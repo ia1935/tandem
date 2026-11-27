@@ -2,7 +2,7 @@
 
   python -m inkling.server --port 5902 [--slots 4] [--pool-tokens 2000000] [--gpu-ctx 16384] [--graphs]
 
-Endpoints: GET / (live status page), GET /stats (its JSON), GET /health, GET /v1/models,
+Endpoints: GET / (web UI: chat + monitor), GET /stats (its JSON), GET /health, GET /v1/models,
 POST /v1/chat/completions (stream or not). Request lifecycle is logged to stdout (see inkling/monitor.py).
 One engine thread owns the GPUs. Each loop iteration: admit waiting requests into free slots (if the pool has
 room for prompt + max_tokens), run one prefill chunk for one prefilling request, then one batched decode step
@@ -26,7 +26,9 @@ import torch  # noqa: E402
 from inkling.config import load_config  # noqa: E402
 from inkling.kv import HostKVPool, State  # noqa: E402
 from inkling.model import Model  # noqa: E402
-from inkling.monitor import PAGE, Monitor  # noqa: E402
+from inkling.monitor import Monitor  # noqa: E402
+
+UI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui", "index.html")
 from inkling.tokenizer import Chat  # noqa: E402
 from inkling.weights import load_weights  # noqa: E402
 
@@ -387,7 +389,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         if path in ("/", "", "/index.html"):
-            return self._html(PAGE)
+            with open(UI, encoding="utf-8") as fh:        # read per request: UI edits need no restart
+                return self._html(fh.read())
         if path == "/stats":
             return self._json(200, ENGINE.mon.snapshot(ENGINE))
         if path == "/health":
