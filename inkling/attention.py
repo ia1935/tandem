@@ -155,7 +155,7 @@ def near_flex(q, Kn, Vn, rel, sink, pos0, near_start, window, is_global):
     zero = torch.zeros(nkv, 1, hd, dtype=Kn.dtype, device=dev)      # sink key/value at index S
     K = torch.cat([Kn, zero], 1)[None]
     V = torch.cat([Vn, zero], 1)[None]
-    relh = rel.permute(1, 0, 2).contiguous()                         # [nh, T, ext] bf16 (exact; upcast in-kernel)
+    rel = rel.contiguous()                                           # [T, nh, ext] bf16, read in-kernel (no copy)
     sinkh = sink.t().float().contiguous()                            # [nh, T]
     # tensors, not Python ints, so a new chunk position does not trigger a recompile
     off = torch.tensor(pos0 - near_start, device=dev)                # q_idx -> key index of the same position
@@ -163,7 +163,7 @@ def near_flex(q, Kn, Vn, rel, sink, pos0, near_start, window, is_global):
 
     def score_mod(score, b, h, qi, kv):
         d = qi + off - kv
-        bias = torch.where((d >= 0) & (d < ext), relh[h, qi, d.clamp(0, ext - 1)], 0.0)
+        bias = torch.where((d >= 0) & (d < ext), rel[qi, h, d.clamp(0, ext - 1)], 0.0)
         return torch.where(kv == S_t, sinkh[h, qi], score + bias)
 
     def mask_mod(b, h, qi, kv):
@@ -193,7 +193,6 @@ def attend(cfg, st, s, visit, q, k, v, rel, sink, pos0):
     W = cfg.window
     vi = visit.index
     qg = group_rows(q, nkv, rep)                      # [nkv, R, hd]
-    relg = group_rows(rel, nkv, rep).float()          # [nkv, R, ext]
     sinkg = group_rows(sink[..., None], nkv, rep)[..., 0].float()   # [nkv, R]
     kt = k.transpose(0, 1).contiguous()               # [nkv, T, hd]
     vt = v.transpose(0, 1).contiguous()
@@ -235,6 +234,7 @@ def attend(cfg, st, s, visit, q, k, v, rel, sink, pos0):
             st.write_global(s, vi, pos0, kt, vt)
         st.write_ring(s, vi, pos0, kt, vt)
         return ungroup_rows(out, T, nkv, rep)
+    relg = group_rows(rel, nkv, rep).float()          # [nkv, R, ext] (torch path only: 4 bytes x T x nh x ext)
     k_pos = torch.arange(near_start, pos0 + T, device=dev)
     rows = max(1, (64 << 20) // (nkv * Kn.shape[1] * 4))
     ms, ls, accs = [], [], []
