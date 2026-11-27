@@ -15,7 +15,8 @@ ap.add_argument("--model", default="inkling-2m")
 a = ap.parse_args()
 c = openai.OpenAI(base_url=a.base, api_key="none", timeout=600)
 M = a.model
-NOTHINK = {"reasoning_effort": "none"}
+NOTHINK = {"reasoning_effort": "none"}   # minimum effort; the model still writes a short reasoning block
+# reasoning tokens count toward max_tokens (as with OpenAI reasoning models), so budgets leave room for it
 TOOLS = [{"type": "function", "function": {"name": "get_weather", "description": "Current weather for a city",
                                            "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
                                                           "required": ["city"]}}}]
@@ -36,7 +37,7 @@ def case(fn):
 @case
 def basic():
     r = c.chat.completions.create(model=M, messages=[{"role": "user", "content": "Reply with just: pong"}],
-                                  max_tokens=20, temperature=0, **NOTHINK)
+                                  max_tokens=300, temperature=0, **NOTHINK)
     assert r.object == "chat.completion" and r.id
     assert r.model == M, f"model echo {r.model!r}"
     ch = r.choices[0]
@@ -48,7 +49,7 @@ def basic():
 
 @case
 def system_multiturn_developer():
-    r = c.chat.completions.create(model=M, max_tokens=30, temperature=0, **NOTHINK, messages=[
+    r = c.chat.completions.create(model=M, max_tokens=300, temperature=0, **NOTHINK, messages=[
         {"role": "developer", "content": "Always answer in uppercase."},
         {"role": "user", "content": "My name is Ada."},
         {"role": "assistant", "content": "NICE TO MEET YOU, ADA."},
@@ -58,7 +59,7 @@ def system_multiturn_developer():
 
 @case
 def content_parts():
-    r = c.chat.completions.create(model=M, max_tokens=20, temperature=0, **NOTHINK, messages=[
+    r = c.chat.completions.create(model=M, max_tokens=300, temperature=0, **NOTHINK, messages=[
         {"role": "system", "content": [{"type": "text", "text": "Be terse."}]},
         {"role": "user", "content": [{"type": "text", "text": "What is 2+3?"},
                                      {"type": "text", "text": "Digits only."}]}])
@@ -75,7 +76,7 @@ def max_completion_tokens_length():
 
 @case
 def stop_sequence():
-    r = c.chat.completions.create(model=M, max_tokens=60, temperature=0, stop=["5"], **NOTHINK,
+    r = c.chat.completions.create(model=M, max_tokens=400, temperature=0, stop=["5"], **NOTHINK,
                                   messages=[{"role": "user", "content": "Count from 1 to 10, comma separated."}])
     t = r.choices[0].message.content
     assert "5" not in t and "4" in t and r.choices[0].finish_reason == "stop", (t, r.choices[0].finish_reason)
@@ -83,7 +84,7 @@ def stop_sequence():
 
 @case
 def stream_with_usage():
-    s = c.chat.completions.create(model=M, stream=True, stream_options={"include_usage": True}, max_tokens=30,
+    s = c.chat.completions.create(model=M, stream=True, stream_options={"include_usage": True}, max_tokens=300,
                                   temperature=0, **NOTHINK, messages=[{"role": "user", "content": "Say hello."}])
     text, fins, usage, n = "", [], None, 0
     for ch in s:
