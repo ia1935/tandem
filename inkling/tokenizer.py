@@ -2,6 +2,8 @@
 import re
 from pathlib import Path
 
+import json
+
 import jinja2
 from tokenizers import Tokenizer
 
@@ -10,6 +12,9 @@ class Chat:
     def __init__(self, ckpt: str):
         self.tok = Tokenizer.from_file(str(Path(ckpt) / "tokenizer.json"))
         env = jinja2.Environment(trim_blocks=False, lstrip_blocks=False)
+        # same as transformers' chat-template tojson (supports indent/separators/sort_keys, keeps unicode)
+        env.filters["tojson"] = lambda x, indent=None, separators=None, sort_keys=False: json.dumps(
+            x, ensure_ascii=False, indent=indent, separators=separators, sort_keys=sort_keys)
 
         def raise_exception(msg):
             raise ValueError(msg)
