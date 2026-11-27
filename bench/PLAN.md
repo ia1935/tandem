@@ -125,3 +125,27 @@ Accepted: c1 +10%, c2 +15%, c4 +19% (short context; no gain once the far segment
 Single-stream decode by context (steady state): 300: 32.5 | 8K: 30.9 | 16K: 29.6 | 32K: 5.9 | 64K: 4.4 tok/s.
 Past ~17K the far segment leaves the GPU mirror: decode drops to eager + CPU host attention (~12 ms at 32K,
 but the eager step alone is ~136 ms vs 34 ms graphed). Next: split graphs around the host-attention call.
+
+### 04:45 decode past the GPU mirror: CUDA-graph host node (INKLING_HOST_GRAPH)
+User data: 1 stream, 16K prompt 29 tok/s, 21-28K prompt 6.2-6.8 tok/s (eager + CPU attention past gpu_ctx).
+Host attention now runs inside the graph: D2H q + GPU partial into pinned buffers, cuLaunchHostFunc runs the
+C++ attention over the slot's host pages (position + page table read from pinned arrays at replay), H2D back.
+Drift at 18K (all steps on host): floor KL 6.0e-5, host graph 1.1e-4, top-1 100%. Needle 35K (both keys in
+host RAM) PASS; soak 4 x 35K PASS (363 s wall, was 421 s).
+| ctx | eager host (before) | host graph |
+|---|---:|---:|
+| 24K | 6.58 | **22.16** |
+| 32K | 5.89 | **17.51** |
+| 64K | 4.40 | **10.23** |
+Accepted (serve.sh default). Now bound by CPU attention: int8 host path 8.6 GB/s vs bf16 18.8 GB/s
+(tests/test_cpu_attn) -> next lever is a SIMD int8 kernel.
+
+### Serving fixes from the same session
+- Scheduler starved decode while long prompts prefilled (one 2K chunk ~4 s per decode step: 0.1 tok/s).
+  Now: while anything decodes, prefill uses 512-token chunks and only runs when decode had its time share
+  (--decode-share 0.5). Soak shows ~8 tok/s decode + ~205 tok/s prefill concurrently.
+- Engine thread died on a prefill OOM and the server hung. Loop errors are now logged and fail only the
+  affected requests (OpenAI error object); a prefill OOM restarts that prompt from 0 with half the chunk
+  (State.reset; tests/test_prefill_rollback). Flex rel-bias kept bf16 (-96 MiB per 2K chunk).
+- Status-page prefill rate aliased between ~400 and ~800 (2K chunks landing in a 5 s window); rates now
+  spread each chunk over its duration.

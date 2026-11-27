@@ -61,7 +61,8 @@ Gates (server, 2M pool, `bench/gates.py`):
 
 Bench (short context, `bench/PLAN.md`): c1 32.5, c2 48.5, c4 64.3 tok/s aggregate; prefill 564 tok/s (2K),
 513 tok/s (16K). Start: c1 5.9, c4 13.5, prefill 408 / 325.
-Single-stream decode by context: 8K 30.9, 16K 29.6, 32K 5.9, 64K 4.4 tok/s (past ~17K: eager + CPU host attn).
+Single-stream decode by context: 8K 30.9, 16K 29.6, 24K 22.2, 32K 17.5, 64K 10.2 tok/s (past ~17K the far
+segment is in host RAM; CPU attention runs as a CUDA-graph host node).
 Monitoring: status page at the server root (llama-swap: /upstream/inkling-2m/), JSON at /stats, request
 lifecycle in the server log (llama-swap Logs), per-request speeds in llama-swap Activity.
 
@@ -72,7 +73,7 @@ tool calls (plain + streamed + result round trip), tool_choice none, reasoning_c
 objects. Not supported: n>1, images, logprobs, forced tool_choice. Minimum effort still reasons (model card).
 Served as `inkling-2m` in llama-swap; dashboard = llama-swap UI Activity (`docs/llama-swap.md`).
 
-Next: CUDA graphs around host attention (decode past 16K context).
+Next: SIMD int8 host attention (CPU-bound past 17K); prefix reuse across chat turns (TTFT).
 
 ## Risks
 - Speed at long context is set by DDR4 bandwidth; no way around it on this box.
