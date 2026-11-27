@@ -106,3 +106,12 @@ bf16-rounded reference; MXFP8 identical). Isolated 8-expert GEMV: NVFP4 125 -> 2
 | fast | **29.64** | **42.34** | **53.33** | 531 | 519 |
 | ctl-l (compile) | 24.25 | 32.51 | 38.52 | 531 | 519 |
 Accepted: c1 +22%, c2 +30%, c4 +38%. Since the session start of this push: c1 20.1 -> 29.6 (+48%).
+
+### 02:23 mirror bucket (INKLING_MIRROR_BUCKET): global decode attention reads a power-of-two bucket of the mirror
+Drift across the 1024 bucket boundary (P=1980, 120 steps): floor KL 6.8e-5, bucket 6.4e-5, top-1 100%.
+| run | c1 | c2 | c4 | prefill 2K | prefill 16K |
+|---|---:|---:|---:|---:|---:|
+| ctl-m (best-v4) | 29.63 | 42.34 | 53.28 | 532 | 520 |
+| mbucket | **32.47** | **48.54** | **63.46** | 531 | 519 |
+| ctl-n (best-v4) | 29.60 | 42.32 | 53.41 | 531 | 519 |
+Accepted: c1 +10%, c2 +15%, c4 +19% (short context; no gain once the far segment fills the 16K mirror).
