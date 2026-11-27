@@ -33,7 +33,8 @@ def fused(f):
                 state["fn"] = torch.compile(f, dynamic=False)
             else:
                 state["fn"] = f
-        if a and isinstance(a[0], torch.Tensor) and a[0].dim() and a[0].shape[0] > 16:
+        x0 = a[0][0] if a and isinstance(a[0], (list, tuple)) and a[0] else (a[0] if a else None)
+        if isinstance(x0, torch.Tensor) and x0.dim() and x0.shape[0] > 16:
             return f(*a, **k)         # prefill chunks stay eager: no recompiles per prompt length
         return state["fn"](*a, **k)
     call.__wrapped__ = f
