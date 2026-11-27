@@ -44,3 +44,4 @@ with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
 ka = prof.key_averages()
 print(ka.table(sort_by="cpu_time_total", row_limit=12, max_name_column_width=40))
 print(ka.table(sort_by="cuda_time_total", row_limit=18, max_name_column_width=60))
+print(ka.table(sort_by="self_cuda_time_total", row_limit=int(os.environ.get("ROWS", "30")), max_name_column_width=70))

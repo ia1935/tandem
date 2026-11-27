@@ -23,7 +23,9 @@ FUSE = {"on": False}     # set only while the decoder runs a decode step (see de
 def fused(f):
     """torch.compile the tensor-only helper when INKLING_COMPILE=1 (decided at first call, so bench/serve env
     applies), only inside decode steps (FUSE["on"]). Shapes are fixed per slot count; helpers are shared by
-    all visits, so each compiles a few times."""
+    all visits, so each compiles a few times.
+    INKLING_PREFILL_COMPILE=1 also compiles the prefill calls, separately and with dynamic shapes (the chunk
+    length is symbolic, so new prompt lengths do not recompile; block-list lengths still specialize)."""
     state = {}
 
     def call(*a, **k):
@@ -35,8 +37,10 @@ def fused(f):
                 state["fn"] = torch.compile(f, dynamic=False)
             else:
                 state["fn"] = f
+            pc = os.environ.get("INKLING_PREFILL_COMPILE", "0") == "1"
+            state["pf"] = torch.compile(f, dynamic=True) if pc else f
         if not FUSE["on"]:
-            return f(*a, **k)         # prefill: eager, so prompt lengths never trigger a recompile
+            return state["pf"](*a, **k)   # prefill: eager unless INKLING_PREFILL_COMPILE (dynamic shapes)
         return state["fn"](*a, **k)
     call.__wrapped__ = f
     call.__name__ = f.__name__
@@ -271,9 +275,9 @@ class Model:
 
     def _moe_grouped(self, lw, u, idx, wts):
         """Prefill MoE: two grouped GEMMs over pairs sorted by expert, weights decoded in-kernel."""
-        from .moe_prefill import TILES, grouped_gemm, plan
+        from .moe_prefill import block_m, grouped_gemm, plan
         cfg = self.cfg
-        BM = TILES[lw.w13.nvfp4][0]
+        BM = block_m(lw.w13.nvfp4)
         k = cfg.top_k
         pair_of_row, tile_e, R = plan(idx, cfg.n_experts, BM)
         valid = pair_of_row >= 0
