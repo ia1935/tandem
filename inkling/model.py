@@ -17,10 +17,13 @@ BF = torch.bfloat16
 F32 = torch.float32
 
 
+FUSE = {"on": False}     # set only while the decoder runs a decode step (see decode.py); prefill stays eager
+
+
 def fused(f):
     """torch.compile the tensor-only helper when INKLING_COMPILE=1 (decided at first call, so bench/serve env
-    applies), for decode-sized calls only (first arg <= 16 rows). Shapes are fixed per slot count; helpers are
-    shared by all visits, so each compiles a few times."""
+    applies), only inside decode steps (FUSE["on"]). Shapes are fixed per slot count; helpers are shared by
+    all visits, so each compiles a few times."""
     state = {}
 
     def call(*a, **k):
@@ -32,9 +35,8 @@ def fused(f):
                 state["fn"] = torch.compile(f, dynamic=False)
             else:
                 state["fn"] = f
-        x0 = a[0][0] if a and isinstance(a[0], (list, tuple)) and a[0] else (a[0] if a else None)
-        if isinstance(x0, torch.Tensor) and x0.dim() and x0.shape[0] > 16:
-            return f(*a, **k)         # prefill chunks stay eager: no recompiles per prompt length
+        if not FUSE["on"]:
+            return f(*a, **k)         # prefill: eager, so prompt lengths never trigger a recompile
         return state["fn"](*a, **k)
     call.__wrapped__ = f
     call.__name__ = f.__name__

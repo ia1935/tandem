@@ -162,6 +162,14 @@ class Decoder:
     # ---- public -----------------------------------------------------------------------------------------------
     @torch.no_grad()
     def step(self, slots, tokens):
+        from .model import FUSE
+        FUSE["on"] = True
+        try:
+            return self._step(slots, tokens)
+        finally:
+            FUSE["on"] = False
+
+    def _step(self, slots, tokens):
         from .model import Batch
         st, cfg = self.st, self.cfg
         for s in slots:
