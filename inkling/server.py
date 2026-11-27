@@ -107,6 +107,77 @@ def timings(r, n_prompt):
             "predicted_per_second": round(gen / gm * 1e3, 2) if gen else 0.0}
 
 
+class BadRequest(Exception):
+    pass
+
+
+def normalize_messages(msgs):
+    """OpenAI chat messages -> what the Inkling template accepts."""
+    if not isinstance(msgs, list) or not msgs:
+        raise BadRequest("'messages' must be a non-empty array")
+    out = []
+    for i, m in enumerate(msgs):
+        if not isinstance(m, dict) or "role" not in m:
+            raise BadRequest(f"messages[{i}] must be an object with a 'role'")
+        m = dict(m)
+        if m["role"] == "developer":
+            m["role"] = "system"
+        if m["role"] not in ("system", "user", "assistant", "tool"):
+            raise BadRequest(f"messages[{i}].role '{m['role']}' is not supported")
+        c = m.get("content")
+        if isinstance(c, list):            # text-only part lists become one string
+            if all(isinstance(p, dict) and p.get("type") in ("text", "input_text") for p in c):
+                m["content"] = "".join(p.get("text", "") for p in c)
+            else:
+                bad = [p.get("type") for p in c if isinstance(p, dict) and p.get("type") not in ("text", "input_text")]
+                raise BadRequest(f"messages[{i}]: content part types {bad} are not supported (text only)")
+        elif c is not None and not isinstance(c, str):
+            raise BadRequest(f"messages[{i}].content must be a string, an array of parts, or null")
+        if m.get("tool_calls"):
+            tcs = []
+            for tc in m["tool_calls"]:
+                tc = json.loads(json.dumps(tc))
+                fn = tc.get("function") or {}
+                args = fn.get("arguments")
+                if isinstance(args, str):
+                    try:
+                        fn["arguments"] = json.loads(args) if args.strip() else {}
+                    except json.JSONDecodeError:
+                        raise BadRequest(f"messages[{i}]: tool call arguments are not valid JSON") from None
+                tc["function"] = fn
+                tcs.append(tc)
+            m["tool_calls"] = tcs
+        out.append(m)
+    return out
+
+
+class StopFilter:
+    """Holds back text that could be the start of a stop string; reports when one is hit."""
+
+    def __init__(self, stops):
+        self.stops = [x for x in stops if x]
+        self.hold = max((len(x) for x in self.stops), default=1) - 1
+        self.buf = ""
+        self.hit = False
+
+    def feed(self, text):
+        if not self.stops:
+            return text
+        self.buf += text
+        cut = min((i for i in (self.buf.find(x) for x in self.stops) if i >= 0), default=-1)
+        if cut >= 0:
+            self.hit = True
+            out, self.buf = self.buf[:cut], ""
+            return out
+        n = max(0, len(self.buf) - self.hold)
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def flush(self):
+        out, self.buf = ("" if self.hit else self.buf), ""
+        return out
+
+
 class Request:
     def __init__(self, ids, max_tokens, temperature, top_p, stream):
         self.ids = ids
@@ -122,6 +193,7 @@ class Request:
         self.last = None
         self.t0 = time.time()
         self.t_first = None
+        self.gen = None          # per-request torch.Generator when `seed` is given
 
 
 class Engine:
@@ -181,7 +253,13 @@ class Engine:
         sp, si = probs.sort(-1, descending=True)
         top_p = torch.tensor([r.top_p for r in reqs], device=logits.device)[:, None]
         sp = sp * ((sp.cumsum(-1) - sp) < top_p)
-        pick = si.gather(1, torch.multinomial(sp / sp.sum(-1, keepdim=True), 1, generator=self.gen))[:, 0]
+        sp = sp / sp.sum(-1, keepdim=True)
+        if any(r.gen is not None for r in reqs):
+            idx = torch.cat([torch.multinomial(sp[i:i + 1], 1, generator=r.gen or self.gen)
+                             for i, r in enumerate(reqs)])
+        else:
+            idx = torch.multinomial(sp, 1, generator=self.gen)
+        pick = si.gather(1, idx)[:, 0]
         cold = torch.tensor([r.temperature <= 0 for r in reqs], device=logits.device)
         return torch.where(cold, greedy, pick).tolist()
 
@@ -240,6 +318,9 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def _err(self, code, msg, typ="invalid_request_error", param=None):
+        return self._json(code, {"error": {"message": msg, "type": typ, "param": param, "code": None}})
+
     def _json(self, code, obj):
         body = json.dumps(obj).encode()
         self.send_response(code)
@@ -255,37 +336,65 @@ class Handler(BaseHTTPRequestHandler):
                              "pool_free_tokens": (e.pool.n_pages - sum(e.reserved.values())) * e.pool.page,
                              "pool_tokens": e.pool.tokens, **e.stats})
         elif self.path == "/v1/models":
-            self._json(200, {"object": "list", "data": [{"id": MODEL_ID, "object": "model",
+            self._json(200, {"object": "list", "data": [{"id": MODEL_ID, "object": "model", "created": 0, "owned_by": "inkling-engine",
                                                          "max_model_len": ENGINE.a.max_model_len}]})
         else:
-            self._json(404, {"error": "not found"})
+            self._err(404, "not found", "not_found_error")
 
     def do_POST(self):
         if self.path not in ("/v1/chat/completions", "/chat/completions"):
-            return self._json(404, {"error": "not found"})
+            return self._err(404, "not found", "not_found_error")
         n = int(self.headers.get("Content-Length", 0))
         try:
             body = json.loads(self.rfile.read(n))
+            if not isinstance(body, dict):
+                raise BadRequest("request body must be a JSON object")
         except json.JSONDecodeError:
-            return self._json(400, {"error": "bad json"})
+            return self._err(400, "request body is not valid JSON")
+        except BadRequest as ex:
+            return self._err(400, str(ex))
         e = ENGINE
+        model_name = body.get("model") or MODEL_ID
         kw = dict(body.get("chat_template_kwargs") or {})
         effort = body.get("reasoning_effort", kw.get("reasoning_effort", e.a.effort))
         if kw.get("enable_thinking") is False:
             effort = "none"
         try:
-            text = e.chat.render(body.get("messages", []), reasoning_effort=effort, tools=body.get("tools"))
+            if int(body.get("n") or 1) != 1:
+                raise BadRequest("only n=1 is supported")
+            msgs = normalize_messages(body.get("messages"))
+            tools = body.get("tools") or None
+            if body.get("tool_choice") == "none":
+                tools = None
+            stop = body.get("stop") or []
+            stop = [stop] if isinstance(stop, str) else list(stop)
+            if len(stop) > 4 or not all(isinstance(x, str) for x in stop):
+                raise BadRequest("'stop' must be a string or an array of up to 4 strings", )
+            temperature = float(body.get("temperature") if body.get("temperature") is not None else 1.0)
+            top_p = float(body.get("top_p") if body.get("top_p") is not None else 1.0)
+            max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or e.a.default_max_tokens)
+            if max_tokens < 1:
+                raise BadRequest("max_tokens must be >= 1")
+        except BadRequest as ex:
+            return self._err(400, str(ex))
+        except (TypeError, ValueError) as ex:
+            return self._err(400, f"bad parameter: {ex}")
+        try:
+            text = e.chat.render(msgs, reasoning_effort=effort, tools=tools)
         except Exception as ex:  # noqa: BLE001
-            return self._json(400, {"error": f"template: {ex}"})
+            return self._err(400, f"template: {ex}")
         ids = e.chat.encode(text)
-        max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or e.a.default_max_tokens)
         limit = min(e.a.max_model_len, e.pool.tokens)
         if len(ids) + max_tokens > limit:
             max_tokens = limit - len(ids)
             if max_tokens <= 0:
-                return self._json(400, {"error": f"prompt of {len(ids)} tokens exceeds context {limit}"})
-        r = Request(ids, max_tokens, float(body.get("temperature", 1.0)), float(body.get("top_p", 1.0)),
-                    bool(body.get("stream")))
+                return self._err(400, f"prompt of {len(ids)} tokens exceeds context {limit}",
+                                 param="messages")
+        r = Request(ids, max_tokens, temperature, top_p, bool(body.get("stream")))
+        if body.get("seed") is not None:
+            r.gen = torch.Generator(device=e.w.head_device).manual_seed(int(body["seed"]))
+        include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+        stopf = StopFilter(stop)
         e.submit(r)
         parser = OutputParser(e.chat)
         cid = "chatcmpl-" + uuid.uuid4().hex[:16]
@@ -303,27 +412,47 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
 
             def chunk(delta, finish=None):
-                return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
-                        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+                return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model_name,
+                        "system_fingerprint": None,
+                        "choices": [{"index": 0, "delta": delta, "logprobs": None, "finish_reason": finish}]}
             try:
-                send(chunk({"role": "assistant"}))
+                send(chunk({"role": "assistant", "content": ""}))
                 n_tc = 0
+                stopped = False
                 while True:
                     kind, val = r.out.get()
                     if kind == "done":
-                        fin = "tool_calls" if parser.tool_calls else ("length" if val == "length" else "stop")
+                        rest = stopf.flush()
+                        if rest:
+                            send(chunk({"content": rest}))
+                        fin = "tool_calls" if parser.tool_calls else (
+                            "length" if val == "length" and not stopped else "stop")
                         last = chunk({}, fin)
-                        last["usage"] = {"prompt_tokens": len(ids), "completion_tokens": r.generated,
-                                         "total_tokens": len(ids) + r.generated}
-                        last["timings"] = timings(r, len(ids))
+                        last["timings"] = timings(r, len(ids))       # llama.cpp extension (llama-swap reads it)
                         send(last)
+                        if include_usage:
+                            u = chunk({})
+                            u["choices"] = []
+                            u["usage"] = {"prompt_tokens": len(ids), "completion_tokens": r.generated,
+                                          "total_tokens": len(ids) + r.generated}
+                            send(u)
                         send("[DONE]")
                         self.wfile.write(b"0\r\n\r\n")
                         break
+                    if stopped:
+                        continue
                     for field, d in parser.feed(val):
                         if field == "tool_call":
                             send(chunk({"tool_calls": [{"index": n_tc, **d}]}))
                             n_tc += 1
+                        elif field == "content":
+                            d = stopf.feed(d)
+                            if d:
+                                send(chunk({"content": d}))
+                            if stopf.hit:
+                                stopped = True
+                                r.cancelled = True
+                                break
                         else:
                             send(chunk({field: d}))
             except (BrokenPipeError, ConnectionResetError):
@@ -331,24 +460,33 @@ class Handler(BaseHTTPRequestHandler):
             return
         content, reasoning = [], []
         reason = "stop"
+        stopped = False
         while True:
             kind, val = r.out.get()
             if kind == "done":
                 reason = val
                 break
+            if stopped:
+                continue
             for field, d in parser.feed(val):
                 if field == "content":
-                    content.append(d)
+                    content.append(stopf.feed(d))
+                    if stopf.hit:
+                        stopped = True
+                        r.cancelled = True
+                        break
                 elif field == "reasoning_content":
                     reasoning.append(d)
-        msg = {"role": "assistant", "content": "".join(content) or None}
+        content.append(stopf.flush())
+        msg = {"role": "assistant", "content": "".join(content) or None, "refusal": None}
         if reasoning:
             msg["reasoning_content"] = "".join(reasoning)
         if parser.tool_calls:
             msg["tool_calls"] = parser.tool_calls
-        fin = "tool_calls" if parser.tool_calls else ("length" if reason == "length" else "stop")
-        self._json(200, {"id": cid, "object": "chat.completion", "created": created, "model": MODEL_ID,
-                         "choices": [{"index": 0, "message": msg, "finish_reason": fin}],
+        fin = "tool_calls" if parser.tool_calls else ("length" if reason == "length" and not stopped else "stop")
+        self._json(200, {"id": cid, "object": "chat.completion", "created": created, "model": model_name,
+                         "system_fingerprint": None,
+                         "choices": [{"index": 0, "message": msg, "logprobs": None, "finish_reason": fin}],
                          "usage": {"prompt_tokens": len(ids), "completion_tokens": r.generated,
                                    "total_tokens": len(ids) + r.generated},
                          "timings": timings(r, len(ids))})
