@@ -151,9 +151,11 @@ class Batch:
 
     def on(self, dev):
         """(row positions [N], row slot ids [N]) on dev."""
-        if self.decode:
-            idx = self._idx[dev]
-            return self.st.pos_dev[dev].index_select(0, idx), idx
+        if self.decode:      # once per device and forward (graphs replay segments in order, so later ones reuse it)
+            if dev not in self._dev:
+                idx = self._idx[dev]
+                self._dev[dev] = (self.st.pos_dev[dev].index_select(0, idx), idx)
+            return self._dev[dev]
         if dev not in self._dev:
             pos = torch.cat([torch.arange(p, p + n) for _, p, n in zip(self.slots, self.pos0s, self.counts)])
             sl = torch.tensor([s for s, n in zip(self.slots, self.counts) for _ in range(n)])
@@ -162,16 +164,20 @@ class Batch:
 
 
 def message_gate(t, pre, h, m):
-    return _mgate(h, m, t[pre + "down_weight"], t[pre + "forget_weight"], t[pre + "gain_weight"])
+    fg = t.get(pre + "fg_weight")
+    if fg is None:                       # forget and gain read the same input: one [2H, r] matmul
+        fw, gw = t[pre + "forget_weight"], t[pre + "gain_weight"]
+        fg = t[pre + "fg_weight"] = torch.cat([fw, gw]).contiguous()
+        t[pre + "forget_weight"], t[pre + "gain_weight"] = fg[:fw.shape[0]], fg[fw.shape[0]:]   # views, no copy
+    return _mgate(h, m, t[pre + "down_weight"], fg)
 
 
 @fused
-def _mgate(h, m, down, forget, gain):
+def _mgate(h, m, down, fg):
     hf, mf = h.float(), m.float()
     z = torch.cat([rms0(hf), rms0(mf)], dim=-1).to(BF)
     d = (z @ down.t()).float()
-    f = torch.tanh(d @ forget.t())
-    g = torch.tanh(d @ gain.t())
+    f, g = torch.tanh(d @ fg.t()).chunk(2, dim=-1)
     return (1 - f) * hf + g * mf
 
 
