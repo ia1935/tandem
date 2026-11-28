@@ -192,6 +192,7 @@ class Decoder:
         st.decode_mlen = mirror_bucket(max(st.pos[s] for s in slots) - cfg.window + 1, st.gpu_ctx, host)
         host_graph = host and os.environ.get("INKLING_HOST_GRAPH", "0") == "1"
         st.decode_host = host_graph
+        st.decode_any_host = host
         for s in slots:                  # read by the graph host node at replay time
             st.pos_host[s] = st.pos[s]
         key = (tuple(slots), st.decode_mlen, host_graph)

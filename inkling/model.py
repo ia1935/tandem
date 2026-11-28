@@ -18,6 +18,7 @@ F32 = torch.float32
 
 
 FUSE = {"on": False}     # set only while the decoder runs a decode step (see decode.py); prefill stays eager
+DEC_ATTN = os.environ.get("INKLING_DECODE_ATTN", "torch") == "triton"   # one Triton kernel per visit, all slots
 
 
 def fused(f):
@@ -345,6 +346,10 @@ class Model:
             k = self._conv(batch, k, t["attn.k_sconv.weight"], tails["k"])
             v = self._conv(batch, v, t["attn.v_sconv.weight"], tails["v"])
         k, v = kv_post(k, v, T, nkv, hd, cfg.qk_clip, cfg.eps)
+        if batch.decode and DEC_ATTN and not getattr(st, "decode_any_host", False):
+            from .decode_attn import attend_decode_batched
+            o = attend_decode_batched(cfg, st, visit, rows, pos, q, k, v, rel_logits, sink)
+            return attn_out(o, gate_x, t["attn.wo_ud.weight"], T, nh * hd)
         if batch.decode:
             outs = [attend_decode(cfg, st, s, visit, q[i], k[i], v[i], rel_logits[i], sink[i], pos[i],
                                   None if batch.graph else st.pos[s])[None]

@@ -106,6 +106,7 @@ class State:
         devs = sorted({weights.layers[v.layer].device for v in cfg.visits} | {weights.head_device}, key=str)
         self.pos_dev = {d: torch.zeros(S, dtype=torch.long, device=d) for d in devs}   # decode positions
         self.ring_j = {d: torch.arange(W, device=d) for d in devs}
+        self.heads_ar = {d: torch.arange(nkv, device=d) for d in devs}
         self.mirror_j = {d: torch.arange(max(gpu_ctx, 1), device=d) for d in devs}
         for v in cfg.visits:
             dev = weights.layers[v.layer].device
