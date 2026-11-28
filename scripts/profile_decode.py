@@ -78,12 +78,14 @@ with profile(activities=[ProfilerActivity.CUDA]) as prof:
 per = collections.defaultdict(collections.Counter)
 names = collections.defaultdict(collections.Counter)
 count = collections.Counter()
+ncount = collections.defaultdict(collections.Counter)
 for ev in prof.events():
     if ev.device_type.name != "CUDA":
         continue
     fam = next((f for k, f in FAM if k in ev.name), "other")
     per[ev.device_index][fam] += ev.device_time / 1e3 / N
-    names[ev.device_index][ev.name[:90]] += ev.device_time / 1e3 / N
+    names[ev.device_index][ev.name[:150]] += ev.device_time / 1e3 / N
+    ncount[ev.device_index][ev.name[:150]] += 1 / N
     count[ev.device_index] += 1 / N
 tot = 0
 for d in sorted(per):
@@ -92,8 +94,8 @@ for d in sorted(per):
     print(f"\ncuda:{d} kernels {s:.2f} ms/step ({count[d]:.0f} launches)")
     for f, v in per[d].most_common():
         print(f"  {v:7.2f} ms  {f}")
-    for n, v in names[d].most_common(8):
-        print(f"      {v:6.2f}  {n}")
+    for n, v in names[d].most_common(int(os.environ.get("TOP", "8"))):
+        print(f"      {v:6.2f}  {ncount[d][n]:5.0f}x  {n}")
 print(f"\nkernel sum {tot:.2f} ms/step vs graph wall {g:.2f} ms -> gaps {g - tot:.2f} ms")
 
 if os.environ.get("SHAPES") == "1":       # dense matmul shapes: GPU time per step and achieved bandwidth

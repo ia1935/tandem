@@ -149,3 +149,60 @@ Accepted (serve.sh default). Now bound by CPU attention: int8 host path 8.6 GB/s
   (State.reset; tests/test_prefill_rollback). Flex rel-bias kept bf16 (-96 MiB per 2K chunk).
 - Status-page prefill rate aliased between ~400 and ~800 (2K chunks landing in a 5 s window); rates now
   spread each chunk over its duration.
+
+## 2026-11-27 20:30 – 2026-11-28 02:00: prefill + long-context push (second session)
+
+Start (best-v5 = serve.sh at 894195f, re-measured): c1 32.4, c2 48.7, c4 64.6, prefill 2K 579, 16K 528,
+32K 630 tok/s; long decode 24K 21.9, 32K 17.4, 64K 9.9 tok/s.
+Prefill profile (2K chunk at 6K ctx, CUDA 3.3 s): MoE grouped 1.19 s (12 TFLOPS), flex 575 ms (4 TFLOPS),
+eager depth_attn/rms glue ~0.8 s (fp32 stacks, cats), copies 372 ms.
+
+| # | lever | config | result (median, between two controls) | verdict |
+|---|---|---|---|---|
+| 1 | prefill helpers compiled, dynamic shapes (INKLING_PREFILL_COMPILE) | pf-compile | 2K 579 -> 710, 16K 528 -> 651; decode same; drift KL 1.7e-4 vs floor 2.5e-4 | accepted |
+| 2 | 4096-token prefill chunks | pfc-ch4k | OOM on cuda:1 (4 slots x 16K mirror) | rejected |
+| 3 | FlexAttention tiles (INKLING_FLEX_NEAR 64/32/4w/2s, FAR 128/32/4w/2s; sweep tests/sweep_flex) | flex-tiles | local 12.6 -> 5.6 ms, far 18.6 -> 4.9 ms per call; 2K 710 -> 782, 16K 651 -> 707, 32K 630 -> 710; test_flex_attn worst unchanged | accepted |
+| 4 | MoE v2 NVFP4 grouped kernel (INKLING_MOE_V2): e2m1*e4m3 exact in bf16 via fp16 bit decode, per-expert factor in the epilogue, contiguous x + one dot; BM 64 (padding util 0.69 -> 0.82 at T=2048) | moe-v2 | w13 14.4 -> 6.2 ms, w2 13.4 -> 3.5 ms (tests/sweep_moe_v2); 2K 782 -> 1073, 16K 733 -> 980, 32K 710 -> 940; err vs fp32 ref 3.4e-3 (v1 4.5e-3); drift KL 3.4e-4 | accepted |
+| 5 | flex path: drop unused fp32 rel copy, read rel in place | best-v7 (code) | 2K 1073 -> 1136, 16K 979 -> 1031, 32K 940 -> 987; peak -240 MiB/card | accepted |
+| 6 | AVX2 int8 host attention (INKLING_CPU_SIMD), R=3/hd=128 | long-simd | 8.7 -> 34.5 GB/s (tests/test_cpu_attn); decode 24K 21.9 -> 26.0, 32K 17.4 -> 23.5, 64K 9.9 -> 16.9; drift at 19K KL 3.0e-4 vs floor 1.9e-4, top-1 100% | accepted |
+| 7 | one-slot decode through the per-row conv helpers (INKLING_ROWS_CONV) | profile_decode x2 each | 31.05 -> 30.78 ms/step (+1%), 84 fewer kernels | accepted (small) |
+| 8 | prefix reuse (server --min-reuse 512): parked slots keep live state + snapshot of rings/tails at end of prompt | e2e / multiturn | next turn of a 9.7K chat: TTFT 8-11 s -> 0.3-0.75 s; passkey recall after reuse 3/3; tests/test_prefix_reuse within floor | accepted |
+| 9 | decode graph keys capped (INKLING_GRAPH_KEYS=8, LRU) + VRAM check before each prefill chunk (drop graphs, then halve chunk) | bench/workload | see below | accepted (fix) |
+
+Remaining prefill profile after #5 (CUDA 1.65 s per 2K chunk): MoE nv2 512 ms + mxfp8 v1 69 ms, flex 191 ms,
+dense mm 190 ms, copies ~150 ms (cross-GPU block transfers 64 ms).
+
+Decode profile (c1, 31 ms/step): LM head 2.7 ms and big projections at 330 GB/s; experts 6.8 ms (272 GB/s);
+~7 ms of glue over ~7K kernels; small GEMVs (message gates, router) launch-bound. Bytes floor 16.6 ms. Without
+reading fewer bytes per token (speculative decoding, or labelled-lossy dense quant) c1 stays ~32.
+
+### Serving: OOM under real use (found from the user's llama-swap session, fixed)
+Symptom: prefill OOM on cuda:1 at the first 2048 chunk of new prompts after a while of multi-turn use; the
+recovery restarts the prompt from 0 (losing the prefix reuse). Cause (tests/probe_graph_mem): every decode graph
+key (slot tuple x mirror bucket x host) pins ~25-45 MiB of driver memory outside the torch allocator (graph exec
+objects); 15 slot tuples alone = +560 MiB, and with buckets the count grows until the ~570 MiB a 2048 chunk needs
+(tests/probe_prefill_mem: 0.27-0.29 MiB/token, flat with position) is gone. bench/workload (3 concurrent 8-turn
+chats + a 65K prompt during a decode) before the fix: 6 OOM restarts, failed requests; after: 0 OOMs, driver used
+flat at 10.65 / 10.20 GiB.
+
+### Decode while a prompt prefills
+By design (--decode-share 0.5, shared chunk 512): decode gets half the GPU time, so a stream at ~30 tok/s runs
+~15 tok/s while another prompt prefills (bench/workload: 15.7 tok/s during a 65K prefill, which ran at 485 tok/s).
+Small chunks cost prefill efficiency; mixing decode rows into prefill chunks does not help much here because a
+chunk reads nearly every expert (64 tokens -> 98% of experts).
+
+### Serve path (scripts/serve.sh, llama-swap inkling-2m)
+New defaults: PREFILL_COMPILE, MOE_V2, FLEX_NEAR/FAR, CPU_SIMD, ROWS_CONV; compile caches in ~/inkling/cache
+(/tmp is tmpfs: cache lost on reboot). Startup: 120 s cold (empty caches), ~60 s warm (prefill compile +11 s).
+Gates on the final build: chat, stream, tools, needle 35K (59 s, was 105 s), soak 4 x 35K (212 s, was 363 s): PASS.
+Through llama-swap: 9.6K prompt 995 tok/s, next turn 0.75 s, decode 28-30 tok/s.
+
+### STATUS
+| metric | session start | now | ceiling |
+|---|---:|---:|---:|
+| prefill 2K / 16K / 32K | 579 / 528 / 630 | 1136 / 1032 / 988 | ~2,700 |
+| decode c1 / c2 / c4 | 32.4 / 48.7 / 64.6 | 32.5 / 48.6 / 64.5 | 60 / 92 / 128 |
+| decode 24K / 32K / 64K | 21.9 / 17.4 / 9.9 | 26.0 / 23.5 / 16.9 | - / 33 / - |
+Next levers (est.): DSpark speculative decoding (c1 1.5-2x, multi-hour, drafter + verify + rollback);
+pipelining the two GPUs for concurrent decode (c2/c4 +10-25%); slot-invariant decode graphs (fewer keys, no
+recaptures); MXFP8 v2 grouped kernel + fewer cross-GPU copies in prefill (2-4%).

@@ -6,7 +6,9 @@ Between segments the carried activations (x, block states, pass bookkeeping) are
 Graphs are captured per slot tuple after one eager step (which warms up cuBLAS/Triton), and only used
 when no slot needs host-RAM attention (graphs cannot contain the CPU part).
 """
+import collections
 import os
+
 import torch
 
 BF = torch.bfloat16
@@ -71,7 +73,11 @@ class Decoder:
         self.m, self.st, self.cfg, self.w = model, st, model.cfg, model.w
         self.segs = plan_segments(self.cfg, self.w)
         self.graphs_on = graphs
-        self.graphs = {}
+        # captured graphs, least recently used first. Each key (slot tuple, mirror bucket, host) pins ~25-45 MiB of
+        # driver memory per GPU outside the torch allocator (graph exec objects), so the count is capped
+        # (INKLING_GRAPH_KEYS) and the server drops old ones when a prefill chunk needs the room (free_graphs).
+        self.graphs = collections.OrderedDict()
+        self.max_keys = int(os.environ.get("INKLING_GRAPH_KEYS", "8"))
         self.seen = set()
 
     # ---- one segment ---------------------------------------------------------------------------------------
@@ -159,6 +165,12 @@ class Decoder:
             src = out
         return src  # logits from the head graph
 
+    def free_graphs(self, n=1):
+        """Drop the n least recently used graph keys (their driver memory is released at once)."""
+        for _ in range(min(n, len(self.graphs))):
+            self.graphs.popitem(last=False)
+        return len(self.graphs)
+
     # ---- public -----------------------------------------------------------------------------------------------
     @torch.no_grad()
     def step(self, slots, tokens):
@@ -185,7 +197,10 @@ class Decoder:
         key = (tuple(slots), st.decode_mlen, host_graph)
         if self.graphs_on and (not host or host_graph) and key in self.seen:
             if key not in self.graphs:
+                while len(self.graphs) >= self.max_keys:
+                    self.graphs.popitem(last=False)
                 self.graphs[key] = self._capture(key[0], x0)
+            self.graphs.move_to_end(key)
             logits = self._replay(self.graphs[key], x0)
         else:
             batch = Batch(list(slots), [st.pos[s] for s in slots], [1] * len(slots), st=st, decode=True)

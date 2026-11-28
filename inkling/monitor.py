@@ -31,6 +31,16 @@ class Monitor:
         with self.lock:
             self.logs.append(line)
 
+    @staticmethod
+    def vram(devs):
+        """One-line VRAM state per device: torch allocated / reserved, driver free (GiB)."""
+        out = []
+        for d in devs:
+            free, _ = torch.cuda.mem_get_info(d)
+            out.append(f"{d} alloc {torch.cuda.memory_allocated(d) / 2**30:.2f} res "
+                       f"{torch.cuda.memory_reserved(d) / 2**30:.2f} free {free / 2**30:.2f}")
+        return " | ".join(out)
+
     # ---- request lifecycle (called by the engine) --------------------------------------------------------------
     def queued(self, r):
         with self.lock:
@@ -133,7 +143,10 @@ class Monitor:
         for dev in engine.devs:
             free, total = torch.cuda.mem_get_info(dev)
             gpus.append({"device": str(dev), "name": torch.cuda.get_device_name(dev),
-                         "used_gib": round((total - free) / 2**30, 2), "total_gib": round(total / 2**30, 2)})
+                         "used_gib": round((total - free) / 2**30, 2), "total_gib": round(total / 2**30, 2),
+                         "torch_alloc_gib": round(torch.cuda.memory_allocated(dev) / 2**30, 2),
+                         "torch_reserved_gib": round(torch.cuda.memory_reserved(dev) / 2**30, 2),
+                         "torch_peak_gib": round(torch.cuda.max_memory_allocated(dev) / 2**30, 2)})
         mem = {}
         try:
             for line in open("/proc/meminfo"):

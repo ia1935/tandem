@@ -319,6 +319,31 @@ class Engine:
         self.mon.finished(r, reason)
         r.out.put(("done", reason))
 
+    # ---- VRAM headroom for prefill ----------------------------------------------------------------------------
+    PREFILL_MIB_PER_TOKEN = 0.30     # transient peak of a prefill chunk, measured 0.27-0.29 (tests/probe_prefill_mem)
+
+    def _fit_chunk(self, chunk):
+        """Make room for a prefill chunk before running it: drop least recently used decode graphs while any GPU
+        lacks the headroom, then halve the chunk if it still does not fit (an OOM restarts the prompt from 0)."""
+        def short():
+            need = (chunk * self.PREFILL_MIB_PER_TOKEN + 160) * 2**20
+            for d in self.devs:
+                free, _ = torch.cuda.mem_get_info(d)
+                if free + torch.cuda.memory_reserved(d) - torch.cuda.memory_allocated(d) < need:
+                    return True
+            return False
+        dec = getattr(self.model, "_decoder", None)
+        dropped = 0
+        while short() and dec is not None and dec.graphs:
+            dec.free_graphs(1)
+            dropped += 1
+        while short() and chunk > 256:
+            chunk //= 2
+        if dropped:
+            self.mon.log(f"vram    dropped {dropped} decode graph keys for a {chunk}-token chunk: "
+                         f"{self.mon.vram(self.devs)}")
+        return chunk
+
     # ---- sampling on the GPU --------------------------------------------------------------------------------
     def _sample(self, logits, reqs):
         temps = torch.tensor([max(r.temperature, 1e-5) for r in reqs], device=logits.device)[:, None]
@@ -385,7 +410,7 @@ class Engine:
             if pre and (not dec or debt <= 0):
                 # shortest remaining prefill first: a short prompt is not stuck behind a long one
                 r = min(pre, key=lambda q: len(q.ids) - q.done_prefill)
-                chunk = min(self.a.chunk if not dec else self.a.shared_chunk, r.chunk_cap)
+                chunk = self._fit_chunk(min(self.a.chunk if not dec else self.a.shared_chunk, r.chunk_cap))
                 a, b = r.done_prefill, min(len(r.ids), r.done_prefill + chunk)
                 t_chunk = time.time()
                 try:
@@ -393,6 +418,7 @@ class Engine:
                 except torch.OutOfMemoryError:
                     # a failed chunk can leave ring/tails/KV partly written: restart this prompt from 0 with
                     # half the chunk (rare; correct by construction)
+                    self.mon.log(f"[{r.rid}] OOM VRAM: {self.mon.vram(self.devs)}")
                     torch.cuda.empty_cache()
                     if r.chunk_cap <= 256 and chunk <= 256:
                         raise
