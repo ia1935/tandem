@@ -206,3 +206,14 @@ Through llama-swap: 9.6K prompt 995 tok/s, next turn 0.75 s, decode 28-30 tok/s.
 Next levers (est.): DSpark speculative decoding (c1 1.5-2x, multi-hour, drafter + verify + rollback);
 pipelining the two GPUs for concurrent decode (c2/c4 +10-25%); slot-invariant decode graphs (fewer keys, no
 recaptures); MXFP8 v2 grouped kernel + fewer cross-GPU copies in prefill (2-4%).
+
+### 2026-11-28 02:20 DSpark speculative decoding: drafter ported, verify not built (does not pay here)
+`inkling/dspark.py` ports vLLM's Inkling2 DSpark draft (3 dense layers over mixed target features, recurrent
+Markov head, greedy). `tests/test_dspark_accept.py` (greedy target, simulated verify, 3 prompts, 193 steps):
+mean acceptance length 2.38 at 7 drafts (3.06 on code, 1.99 on prose); P(>=1 draft accepted) 57%, P(>=2) 34%,
+P(>=3) 22%. Verify cost proxy = measured decode step for B rows (c1 31.0, c2 41.2, c4 62.0 ms): each extra
+verified token costs ~10 ms (8 of 128 experts per token barely overlap, plus per-row attention/glue), the
+draft ~5 ms (backbone 2 ms, base logits over the 200K-row LM head 2.8 ms, Markov steps).
+Projected tok/s: K=1 34.0, K=2 33.4, K=3 31.3, K=7 21.4 vs 32.3 plain -> at most +5% greedy, less with
+sampling. Not built further. It becomes worth it only if the per-row decode cost falls toward the expert floor
+(~6.8 ms) and the draft LM head is vocab-pruned (~0.5 ms): then K=2 ~ +20%.

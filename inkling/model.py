@@ -420,9 +420,14 @@ class Model:
     def norm_embed(self, x):
         return rmsnorm(x, self.w.embed_norm, self.cfg.eps)
 
-    def head(self, x, B):
+    def final_hidden(self, x, B):
         h = depth_attn(B, x, self.w.final_query)[:, 0]
-        h = rmsnorm(h, self.w.final_norm, self.cfg.eps).to(BF)
+        return rmsnorm(h, self.w.final_norm, self.cfg.eps).to(BF)
+
+    def head(self, x, B, h=None):
+        h = self.final_hidden(x, B) if h is None else h
+        if getattr(self, "capture", None) is not None:     # drafter features: final-norm output
+            self.capture[len(self.cfg.visits)] = h
         return softcap((h @ self.w.unembed.t()).float(), self.cfg.logit_cap)
 
     def _run(self, st, batch, ids, logits_last):
@@ -450,6 +455,8 @@ class Model:
                     prev_x, prev_bank = x, B[n_pre_blocks + 1:]
                     x, B = pre_x, list(pre_B)
             to(dev)
+            if getattr(self, "capture", None) is not None and v.index in self.capture_at:
+                self.capture[v.index] = x                    # drafter features: AttnRes partial entering v
             messages = None
             if v.pass_idx > 0:
                 q = w.msg_q_by_dev[dev][v.layer - cfg.core_start]           # [4, H]
@@ -461,6 +468,11 @@ class Model:
                 B = B + [x]
             x = nx
         to(dev0)
+        if getattr(self, "capture", None) is not None:      # features of every row, logits of the last ones
+            h = self.final_hidden(x, B)
+            out = self.head(None, None, h if logits_last is None else h[-logits_last:])
+            self.capture[len(cfg.visits)] = h
+            return out
         if logits_last is not None:
             x = x[-logits_last:]
             B = [b[-logits_last:] for b in B]
