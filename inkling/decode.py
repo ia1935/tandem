@@ -73,11 +73,12 @@ class Decoder:
         self.m, self.st, self.cfg, self.w = model, st, model.cfg, model.w
         self.segs = plan_segments(self.cfg, self.w)
         self.graphs_on = graphs
+        self.taps = getattr(model, "spec_taps", set())   # visit indices whose input the drafter reads
         # captured graphs, least recently used first. Each key (slot tuple, mirror bucket, host) pins ~25-45 MiB of
         # driver memory per GPU outside the torch allocator (graph exec objects), so the count is capped
         # (INKLING_GRAPH_KEYS) and the server drops old ones when a prefill chunk needs the room (free_graphs).
         self.graphs = collections.OrderedDict()
-        self.max_keys = int(os.environ.get("INKLING_GRAPH_KEYS", "8"))
+        self.max_keys = int(os.environ.get("INKLING_GRAPH_KEYS", "12"))
         self.seen = set()
 
     # ---- one segment ---------------------------------------------------------------------------------------
@@ -94,6 +95,8 @@ class Decoder:
                 else:
                     c.prev_x, c.prev_bank = c.x, c.B[c.n_pre + 1:]
                     c.x, c.B = c.pre_x, list(c.pre_B)
+            if batch.verify and v.index in self.taps:
+                batch.feats[v.index] = c.x           # drafter features: AttnRes partial entering visit v
             messages = None
             if v.pass_idx > 0:
                 messages = depth_attn(c.prev_bank, c.prev_x, w.msg_q_by_dev[dev][v.layer - cfg.core_start])
@@ -105,7 +108,11 @@ class Decoder:
             c.x = nx
         return c
 
-    def _head(self, c):
+    def _head(self, c, batch=None):
+        if batch is not None and batch.verify:
+            h = self.m.final_hidden(c.x, c.B)
+            batch.feats[len(self.cfg.visits)] = h
+            return self.m.head(None, None, h)
         return self.m.head(c.x, c.B)
 
     # ---- eager ------------------------------------------------------------------------------------------------
@@ -115,12 +122,14 @@ class Decoder:
             c = c.map(lambda t: t.to(dev))
             c = self._run_seg(batch, c, i)
         c = c.map(lambda t: t.to(self.w.head_device))
-        return self._head(c)
+        return self._head(c, batch)
 
     # ---- graphs -----------------------------------------------------------------------------------------------
-    def _capture(self, slots, x0):
+    def _capture(self, slots, x0, verify=0):
         from .model import Batch
-        batch = Batch(list(slots), [0] * len(slots), [1] * len(slots), st=self.st, decode=True, graph=True)
+        batch = Batch(list(slots), [0] * len(slots), [1] * len(slots), st=self.st, decode=True, graph=True,
+                      verify=verify)
+        batch.feats = {}
         parts = []
         c = Carry(x0)
         for i, (dev, _) in enumerate(self.segs + [(self.w.head_device, None)]):
@@ -131,12 +140,16 @@ class Decoder:
                 # and each graph's live outputs are held by `parts`, so the allocator never hands them out
                 self._pools = getattr(self, "_pools", {})
                 pool = self._pools.setdefault(dev, torch.cuda.graph_pool_handle())
+                if verify and os.environ.get("INKLING_VERIFY_POOL") == "own":
+                    pool = None
                 with torch.cuda.graph(g, pool=pool, stream=self._capture_stream(dev)):
-                    out = self._run_seg(batch, cin.map(lambda t: t), i) if i < len(self.segs) else self._head(cin)
+                    out = (self._run_seg(batch, cin.map(lambda t: t), i) if i < len(self.segs)
+                           else self._head(cin, batch))
             parts.append((dev, cin, g, out))
             c = out if i < len(self.segs) else None
-        self._keep = getattr(self, "_keep", []) + [batch]   # its index tensors are baked into the graphs
-        return parts
+        # the batch lives as long as its graphs (index tensors and, for verify, the stash outputs are baked in)
+        batch.pools = self._pools      # commit graphs share the decoder's pools (spec.commit)
+        return parts, batch
 
     def _capture_stream(self, dev):
         """A side stream per device whose cuBLAS handle/workspace exist before capture (no state touched)."""
@@ -169,7 +182,40 @@ class Decoder:
         """Drop the n least recently used graph keys (their driver memory is released at once)."""
         for _ in range(min(n, len(self.graphs))):
             self.graphs.popitem(last=False)
+        if not self.graphs:
+            # the last graph of a shared pool is gone: PyTorch drops the pool, so its handle must not be reused
+            self._pools = {}
         return len(self.graphs)
+
+    # ---- speculative verification ----------------------------------------------------------------------------
+    @torch.no_grad()
+    def verify(self, s, tokens):
+        """T = len(tokens) consecutive tokens of slot s at st.pos[s].. (anchor + drafts) -> (logits [T, V], batch).
+        The slot's state is not changed; spec.commit(batch, n) applies the first n. Needs the far segment of
+        every row inside the GPU mirror (no host RAM attention)."""
+        from .model import FUSE, Batch
+        FUSE["on"] = True
+        try:
+            st, cfg, T = self.st, self.cfg, len(tokens)
+            st.reserve(s, st.pos[s] + T)
+            st.set_decode_positions([s])
+            x0 = self.w.embed[torch.as_tensor(tokens, dtype=torch.long)].to(self.w.head_device)
+            st.decode_mlen = mirror_bucket(st.pos[s] - cfg.window, st.gpu_ctx)
+            key = ("verify", s, T, st.decode_mlen)
+            if self.graphs_on and key in self.seen and os.environ.get("INKLING_VERIFY_GRAPH", "1") == "1":
+                if key not in self.graphs:
+                    while len(self.graphs) >= self.max_keys:
+                        self.free_graphs(1)
+                    self.graphs[key] = self._capture([s] * T, x0, verify=T)
+                self.graphs.move_to_end(key)
+                parts, batch = self.graphs[key]
+                return self._replay(parts, x0), batch
+            batch = Batch([s] * T, [0] * T, [1] * T, st=st, decode=True, verify=T)
+            batch.feats = {}
+            self.seen.add(key)
+            return self._eager(batch, x0), batch
+        finally:
+            FUSE["on"] = False
 
     # ---- public -----------------------------------------------------------------------------------------------
     @torch.no_grad()
@@ -199,10 +245,10 @@ class Decoder:
         if self.graphs_on and (not host or host_graph) and key in self.seen:
             if key not in self.graphs:
                 while len(self.graphs) >= self.max_keys:
-                    self.graphs.popitem(last=False)
+                    self.free_graphs(1)
                 self.graphs[key] = self._capture(key[0], x0)
             self.graphs.move_to_end(key)
-            logits = self._replay(self.graphs[key], x0)
+            logits = self._replay(self.graphs[key][0], x0)
         else:
             batch = Batch(list(slots), [st.pos[s] for s in slots], [1] * len(slots), st=st, decode=True)
             logits = self._eager(batch, x0)

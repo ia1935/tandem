@@ -108,6 +108,30 @@ def dynamic_conv(x, dyn_in, w_proj, static_w, tail, n_heads):
 
 
 @fused
+def static_conv_v(x, w, tail):
+    """static_conv without touching the tail; also returns ctx [C, T+3] (tail after n tokens = ctx[:, n:n+3])."""
+    xf = x.float()
+    ctx = torch.cat([tail, xf.t()], dim=1)
+    out = F.conv1d(ctx[None], w[:, None, :], groups=w.shape[0])[0].t()
+    return ((out + xf) / math.sqrt(5)).to(BF), ctx
+
+
+@fused
+def dynamic_conv_v(x, dyn_in, w_proj, static_w, tail, n_heads):
+    """dynamic_conv without touching the tail; also returns ctx [C, T+3]."""
+    T, C = x.shape
+    K = static_w.shape[0]
+    dw = (dyn_in if w_proj is None else dyn_in @ w_proj.t()).float().view(T, n_heads, 1, K)
+    weights = static_w.t().reshape(n_heads, C // n_heads, K) + dw
+    xf = x.float()
+    ctx = torch.cat([tail, xf.t()], dim=1)
+    win = ctx.unfold(1, K, 1).flip(-1)
+    win = win.permute(1, 0, 2).reshape(T, n_heads, C // n_heads, K)
+    out = (win * weights).sum(-1).reshape(T, C)
+    return ((out + xf) / math.sqrt(2 * K + 1)).to(BF), ctx
+
+
+@fused
 def static_conv_rows(x, w, tails, idx):
     """One token per row, each row its own slot: x [B,C] bf16, tails [S,C,3] (rows idx updated)."""
     xf = x.float()
@@ -134,9 +158,14 @@ def dynamic_conv_rows(x, dyn_in, w_proj, static_w, tails, idx, n_heads):
 class Batch:
     """Either one slot with T consecutive tokens (prefill / single decode), or one token for each of B slots."""
 
-    def __init__(self, slots, pos0s, counts, st=None, decode=False, graph=False):
+    def __init__(self, slots, pos0s, counts, st=None, decode=False, graph=False, verify=0):
         self.slots, self.pos0s, self.counts = slots, pos0s, counts
         self.st, self.decode, self.graph = st, decode, graph
+        # verify=T: T consecutive tokens of one slot (speculative verification) on the decode machinery. Nothing
+        # in the slot's state is written: K/V go to kv_stash, conv inputs to tail_stash; spec.commit applies
+        # the accepted prefix.
+        self.verify = verify
+        self.kv_stash, self.tail_stash = {}, []
         self.single = len(slots) == 1
         # INKLING_ROWS_CONV=1: one-slot decode takes the per-row conv helpers too (elementwise, fused)
         self.seq = self.single and not (decode and os.environ.get("INKLING_ROWS_CONV", "0") == "1")
@@ -148,13 +177,18 @@ class Batch:
         self._dev = {}
         if decode:   # slot ids on every device, made eagerly (no host copies inside a graph capture)
             self._idx = {d: torch.tensor(slots, dtype=torch.long).to(d) for d in st.pos_dev}
+            if verify:
+                self._off = {d: torch.arange(verify, dtype=torch.long).to(d) for d in st.pos_dev}
 
     def on(self, dev):
         """(row positions [N], row slot ids [N]) on dev."""
         if self.decode:      # once per device and forward (graphs replay segments in order, so later ones reuse it)
             if dev not in self._dev:
                 idx = self._idx[dev]
-                self._dev[dev] = (self.st.pos_dev[dev].index_select(0, idx), idx)
+                pos = self.st.pos_dev[dev].index_select(0, idx)
+                if self.verify:
+                    pos = pos + self._off[dev]
+                self._dev[dev] = (pos, idx)
             return self._dev[dev]
         if dev not in self._dev:
             pos = torch.cat([torch.arange(p, p + n) for _, p, n in zip(self.slots, self.pos0s, self.counts)])
@@ -301,6 +335,11 @@ class Model:
         return out.to(BF)
 
     def _conv(self, batch, x, w, tails):
+        if batch.verify:
+            s0 = batch.slots[0]
+            out, ctx = static_conv_v(x, w, tails[s0])
+            batch.tail_stash.append((tails, s0, ctx))
+            return out
         if batch.seq:
             return static_conv(x, w, tails[batch.slots[0]])
         return static_conv_rows(x, w, tails, batch.on(x.device)[1])
@@ -341,7 +380,12 @@ class Model:
         tails = st.tails[visit.index]
         if visit.is_global:
             kp, vp = "attn.k_sconv.", "attn.v_sconv."
-            if batch.seq:
+            if batch.verify:
+                s0 = batch.slots[0]
+                k, ck = dynamic_conv_v(k, dw_k, None, t[kp + "static_w"], tails["k"][s0], nkv)
+                v, cv = dynamic_conv_v(v, dw_v, None, t[vp + "static_w"], tails["v"][s0], nkv)
+                batch.tail_stash += [(tails["k"], s0, ck), (tails["v"], s0, cv)]
+            elif batch.seq:
                 s0 = batch.slots[0]
                 k = dynamic_conv(k, dw_k, None, t[kp + "static_w"], tails["k"][s0], nkv)
                 v = dynamic_conv(v, dw_v, None, t[vp + "static_w"], tails["v"][s0], nkv)
@@ -352,6 +396,11 @@ class Model:
             k = self._conv(batch, k, t["attn.k_sconv.weight"], tails["k"])
             v = self._conv(batch, v, t["attn.v_sconv.weight"], tails["v"])
         k, v = kv_post(k, v, T, nkv, hd, cfg.qk_clip, cfg.eps)
+        if batch.verify:
+            from .decode_attn import attend_verify
+            batch.kv_stash[visit.index] = (k, v)
+            o = attend_verify(cfg, st, visit, rows, pos, q, k, v, rel_logits, sink)
+            return attn_out(o, gate_x, t["attn.wo_ud.weight"], T, nh * hd)
         if batch.decode and DEC_ATTN and not getattr(st, "decode_any_host", False):
             from .decode_attn import attend_decode_batched
             o = attend_decode_batched(cfg, st, visit, rows, pos, q, k, v, rel_logits, sink)
@@ -420,13 +469,16 @@ class Model:
         st.pos[s] += T
         return out
 
-    @torch.no_grad()
-    def decode(self, st: State, slots, tokens):
-        """One token per slot -> capped logits [len(slots), Vu]."""
+    def _decoder_for(self, st):
         from .decode import Decoder
         if getattr(self, "_decoder", None) is None or self._decoder.st is not st:
             self._decoder = Decoder(self, st, graphs=getattr(self, "enable_graphs", False))
-        return self._decoder.step(list(slots), tokens)
+        return self._decoder
+
+    @torch.no_grad()
+    def decode(self, st: State, slots, tokens):
+        """One token per slot -> capped logits [len(slots), Vu]."""
+        return self._decoder_for(st).step(list(slots), tokens)
 
     def norm_embed(self, x):
         return rmsnorm(x, self.w.embed_norm, self.cfg.eps)

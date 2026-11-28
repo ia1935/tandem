@@ -88,11 +88,22 @@ class Drafter:
         self.rnn_b = g(m + "rnn_proj.bias", hd).float()
         self.rnn_wf = self.rnn_w.float()
         hw, hb = g(m + "hidden_out.weight", hd).double(), g(m + "hidden_out.bias", hd).double()
+        # Draft vocabulary (INKLING_DRAFT_VOCAB, default all: pruning to the first 64K ids cut acceptance 2.47 -> 1.61): the first N token ids (the tokenizer's ids are
+        # roughly frequency ranked) plus every special token above them. A smaller head makes base logits and
+        # the Markov bias cheaper; tokens outside it are never drafted (verification keeps the output exact).
         U = weights.unembed                                              # [Vu, H] bf16 on the head device
-        self.fold_w = torch.empty(U.shape[0], self.rank, dtype=BF, device=hd)
-        self.fold_b = torch.empty(U.shape[0], dtype=BF, device=hd)
-        for r0 in range(0, U.shape[0], 8192):
-            u = U[r0:r0 + 8192].double()
+        N = min(int(os.environ.get("INKLING_DRAFT_VOCAB", "1000000")), U.shape[0])
+        tok = json.load(open(os.path.join(ckpt, "tokenizer.json")))
+        special = sorted(t["id"] for t in tok.get("added_tokens", []) if N <= t["id"] < U.shape[0])
+        self.vocab_n = N
+        self.U_head = U[:N]                                             # view, no copy
+        self.U_spec = U[special].contiguous()
+        self.spec_ids = torch.tensor(special, dtype=torch.long, device=hd)
+        rows = torch.cat([torch.arange(N, device=hd), self.spec_ids])
+        self.fold_w = torch.empty(rows.numel(), self.rank, dtype=BF, device=hd)
+        self.fold_b = torch.empty(rows.numel(), dtype=BF, device=hd)
+        for r0 in range(0, rows.numel(), 8192):
+            u = U[rows[r0:r0 + 8192]].double()
             self.fold_w[r0:r0 + 8192] = (u @ hw).to(BF)
             self.fold_b[r0:r0 + 8192] = (u @ hb).to(BF)
         self.logit_cap = cfg.logit_cap
@@ -141,14 +152,56 @@ class Drafter:
 
     # ---- one draft step -----------------------------------------------------------------------------------
     @torch.no_grad()
-    def draft(self, s, anchor, p):
-        """Anchor token at position p (not yet committed) -> 7 greedy draft tokens (list) for p+1..p+7."""
-        x0 = self.w.embed[torch.tensor([anchor])].to(self.hd_dev)
-        a = rms(x0, self.w.embed_norm, self.cfg.eps).to(self.dev)                 # target's normalized embedding
+    def draft(self, s, anchor, p, k=None):
+        """Anchor token at position p (not yet committed) -> k (<= 7) greedy draft tokens for p+1..p+k.
+        Replayed from a CUDA graph per (slot, k) after the first call (INKLING_DRAFT_GRAPH=0: eager)."""
+        k = k or self.n_spec
+        if not hasattr(self, "_io"):
+            self._io = {"emb": torch.zeros(1, self.H, dtype=BF, device=self.dev),
+                        "tok": torch.zeros((), dtype=torch.long, device=self.hd_dev),
+                        "pos": torch.zeros((), dtype=torch.long, device=self.dev)}
+            self._embed_norm = self.w.embed_norm.to(self.dev)
+            self._graphs, self._seen = {}, set()
+        io = self._io
+        io["emb"].copy_(self.w.embed[anchor][None], non_blocking=True)
+        io["tok"].fill_(anchor)
+        io["pos"].fill_(p)
+        key = (s, k)
+        if os.environ.get("INKLING_DRAFT_GRAPH", "1") == "1" and key in self._seen:
+            if key not in self._graphs:
+                self._graphs[key] = self._capture(s, k)
+            ga, ha, hb, gb, out = self._graphs[key]
+            with torch.cuda.device(self.dev):
+                ga.replay()
+            hb.copy_(ha, non_blocking=True)
+            with torch.cuda.device(self.hd_dev):
+                gb.replay()
+        else:
+            out = self._markov(self._backbone_block(s, k).to(self.hd_dev), io["tok"], s)
+            self._seen.add(key)
+        return out.tolist()
+
+    def _capture(self, s, k):
+        """Two graphs (one per GPU): backbone on dev, Markov head on the head device; h is copied between."""
+        graphs = []
+        for d, fn in ((self.dev, None), (self.hd_dev, None)):
+            st_ = torch.cuda.Stream(device=d)
+            st_.wait_stream(torch.cuda.current_stream(d))
+            graphs.append((d, st_))
+        ga, gb = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+        with torch.cuda.device(self.dev), torch.cuda.graph(ga, stream=graphs[0][1]):
+            ha = self._backbone_block(s, k)
+        hb = torch.empty(ha.shape, dtype=ha.dtype, device=self.hd_dev)
+        with torch.cuda.device(self.hd_dev), torch.cuda.graph(gb, stream=graphs[1][1]):
+            out = self._markov(hb, self._io["tok"], s)
+        return ga, ha, hb, gb, out
+
+    def _backbone_block(self, s, k):
+        io = self._io
+        a = rms(io["emb"], self._embed_norm, self.cfg.eps)                         # target's normalized embedding
         x = torch.cat([a, self.mask_embed[None].expand(self.n_spec, -1)], 0)       # [8, H]
-        pos = torch.arange(p, p + self.block, device=self.dev)
-        h = self._backbone(s, x, pos)
-        return self._markov(h[1:].to(self.hd_dev), anchor, s)
+        pos = io["pos"] + torch.arange(self.block, device=self.dev)
+        return self._backbone(s, x, pos)[1:k + 1]
 
     def _backbone(self, s, x, pos):
         res = None
@@ -199,14 +252,14 @@ class Drafter:
         """h [7, H] bf16 (head device) -> 7 draft token ids."""
         r = self.rank
         f_rnn = self.mix(self.last_feat[s][None], -1, self.mk_norm)[0]             # [H]
-        base = h @ self.w.unembed.t()                                              # [7, V] bf16
+        base = torch.cat([h @ self.U_head.t(), h @ self.U_spec.t()], -1)           # [k, N + specials] bf16
         inp = torch.cat([h, f_rnn[None].expand_as(h)], -1)                          # [7, 2H]
         ctx = inp.float() @ self.rnn_wf[:, 2 * r:].t() + self.rnn_b                  # [7, 3r] fp32
         state = torch.zeros(r, dtype=BF, device=h.device)
-        prev = torch.tensor(anchor, device=h.device)
+        prev = anchor
         out = []
-        for i in range(self.n_spec):
-            inputs = torch.cat([state, self.w1[prev]], -1)
+        for i in range(h.shape[0]):
+            inputs = torch.cat([state, self.w1.index_select(0, prev.view(1))[0]], -1)
             raw = ctx[i] + inputs.float() @ self.rnn_wf[:, :2 * r].t()
             gate, cand, o = rb(raw[:r]), rb(raw[r:2 * r]), rb(raw[2 * r:])
             gate = rb(torch.sigmoid(gate))
@@ -215,6 +268,11 @@ class Drafter:
             latent = torch.tanh(o).to(BF)
             bias = torch.addmm(self.fold_b, latent[None], self.fold_w.t())[0]          # bf16 [V]
             logits = torch.tanh(rb(base[i].float() + bias.float()) / self.logit_cap) * self.logit_cap
-            prev = logits.argmax()
+            j = logits.argmax()
+            if self.spec_ids.numel():
+                sj = self.spec_ids.index_select(0, (j - self.vocab_n).clamp(0, self.spec_ids.numel() - 1).view(1))[0]
+                prev = torch.where(j < self.vocab_n, j, sj)
+            else:
+                prev = j
             out.append(prev)
-        return torch.stack(out).tolist()
+        return torch.stack(out)

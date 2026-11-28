@@ -230,6 +230,12 @@ class Engine:
         self.model = Model(self.cfg, self.w)
         self.model.enable_graphs = a.graphs
         self.st = State(self.cfg, self.w, self.pool, n_slots=a.slots, gpu_ctx=a.gpu_ctx)
+        self.drafter = None
+        if a.spec:      # DSpark speculative decoding for a lone decoding stream (inkling/spec.py)
+            from inkling.dspark import Drafter
+            self.drafter = Drafter(a.ckpt, self.cfg, self.w, devs[-1], a.slots, ctx=a.draft_ctx)
+            self.model.spec_taps = set(self.drafter.taps[:-1])
+            self.model.capture_at = self.model.spec_taps
         self.waiting = queue.Queue()
         self.active = []
         self.reserved = {}
@@ -303,16 +309,23 @@ class Engine:
                              f" ({'snapshot' if snap else 'live'})")
             else:
                 r.slot = self.st.acquire()
+                if self.drafter is not None:
+                    self.drafter.reset(r.slot)
             self.reserved[r.slot] = need
             self.active.append(r)
             self.mon.admitted(r)
 
     def _finish(self, r, reason):
+        if getattr(r, "spec_steps", 0):
+            self.mon.log(f"[{r.rid}] spec    {r.spec_steps} steps, {r.spec_tokens / r.spec_steps:.2f} tokens/step, "
+                         f"accept est {[round(a, 2) for a in r.kctl.a]}")
         s = r.slot
         self.reserved.pop(s, None)
         self.active.remove(r)
         live = r.ids[:r.done_prefill] + (r.gen_ids[:-1] if r.done_prefill == len(r.ids) else [])
-        if self.a.min_reuse > 0 and reason in ("stop", "length", "cancelled") and self.st.pos[s] == len(live):
+        if self.st.pos[s] != len(live):     # e.g. a speculative step committed drafts past the stop token
+            live = None
+        if self.a.min_reuse > 0 and reason in ("stop", "length", "cancelled") and (live or r.snap):
             self.parked[s] = {"live": live, "snap": r.ids if r.snap else None, "t": time.time()}
         else:
             self.st.release(s)
@@ -321,26 +334,35 @@ class Engine:
 
     # ---- VRAM headroom for prefill ----------------------------------------------------------------------------
     PREFILL_MIB_PER_TOKEN = 0.30     # transient peak of a prefill chunk, measured 0.27-0.29 (tests/probe_prefill_mem)
+    PREFILL_MARGIN_MIB = 96
 
     def _fit_chunk(self, chunk):
         """Make room for a prefill chunk before running it: drop least recently used decode graphs while any GPU
-        lacks the headroom, then halve the chunk if it still does not fit (an OOM restarts the prompt from 0)."""
-        def short():
-            need = (chunk * self.PREFILL_MIB_PER_TOKEN + 160) * 2**20
+        lacks the headroom, release cached blocks once, then shrink the chunk (multiples of 256) to what fits
+        (an OOM restarts the prompt from 0)."""
+        def room():
+            # reserved-but-free memory is fragmented (an allocation that misses it retries, which is slow): count
+            # a quarter of it
+            out = []
             for d in self.devs:
                 free, _ = torch.cuda.mem_get_info(d)
-                if free + torch.cuda.memory_reserved(d) - torch.cuda.memory_allocated(d) < need:
-                    return True
-            return False
+                out.append(free + 0.25 * (torch.cuda.memory_reserved(d) - torch.cuda.memory_allocated(d)))
+            return min(out) / 2**20 - self.PREFILL_MARGIN_MIB
+
+        def fits(n):
+            return n * self.PREFILL_MIB_PER_TOKEN <= room()
         dec = getattr(self.model, "_decoder", None)
         dropped = 0
-        while short() and dec is not None and dec.graphs:
+        while not fits(chunk) and dec is not None and dec.graphs:
             dec.free_graphs(1)
             dropped += 1
-        while short() and chunk > 256:
-            chunk //= 2
-        if dropped:
-            self.mon.log(f"vram    dropped {dropped} decode graph keys for a {chunk}-token chunk: "
+        if not fits(chunk):          # cached-but-free blocks (e.g. from dropped graphs) back to the driver, once
+            torch.cuda.empty_cache()
+        want = chunk
+        if not fits(chunk):
+            chunk = max(256, min(chunk, int(room() / self.PREFILL_MIB_PER_TOKEN) // 256 * 256))
+        if dropped or chunk != want:
+            self.mon.log(f"vram    dropped {dropped} decode graph keys, chunk {want} -> {chunk}: "
                          f"{self.mon.vram(self.devs)}")
         return chunk
 
@@ -410,12 +432,22 @@ class Engine:
             if pre and (not dec or debt <= 0):
                 # shortest remaining prefill first: a short prompt is not stuck behind a long one
                 r = min(pre, key=lambda q: len(q.ids) - q.done_prefill)
-                chunk = self._fit_chunk(min(self.a.chunk if not dec else self.a.shared_chunk, r.chunk_cap))
+                chunk = self._fit_chunk(min(self.a.chunk if not dec else self.a.shared_chunk, r.chunk_cap,
+                                            len(r.ids) - r.done_prefill))
                 a, b = r.done_prefill, min(len(r.ids), r.done_prefill + chunk)
                 t_chunk = time.time()
                 try:
+                    feed = self.drafter is not None and b > len(r.ids) - self.drafter.ctx
+                    if feed:                      # the drafter's context: features of the last positions
+                        self.model.capture = {}
                     logits = self.model.prefill(self.st, r.slot, torch.tensor(r.ids[a:b], dtype=torch.long))
+                    if feed:
+                        cap, self.model.capture = self.model.capture, None
+                        dev = self.drafter.dev
+                        self.drafter.store_context(
+                            r.slot, torch.stack([cap[t].to(dev) for t in self.drafter.taps], 1), a)
                 except torch.OutOfMemoryError:
+                    self.model.capture = None
                     # a failed chunk can leave ring/tails/KV partly written: restart this prompt from 0 with
                     # half the chunk (rare; correct by construction)
                     self.mon.log(f"[{r.rid}] OOM VRAM: {self.mon.vram(self.devs)}")
@@ -442,7 +474,12 @@ class Engine:
                     if reason:
                         self._finish(r, reason)
                 dec = [r for r in self.active if r.done_prefill == len(r.ids) and r.last is not None]
-            if dec:
+            if dec and self._can_spec(dec, pre):
+                t_dec = time.time()
+                self.stats["tokens"] += self._spec_step(dec[0])
+                self.mon.decode_step(1, t_dec)
+                debt -= time.time() - t_dec
+            elif dec:
                 t_dec = time.time()
                 logits = self.model.decode(self.st, [r.slot for r in dec], [r.last for r in dec])
                 toks = self._sample(logits, dec)          # .tolist() syncs, so the time below is real
@@ -454,6 +491,39 @@ class Engine:
                 self.mon.decode_step(len(dec), t_dec)
                 debt -= time.time() - t_dec
             self.mon.tick(self)
+
+    # ---- speculative decoding (one decoding stream, nothing prefilling) ------------------------------------------
+    def _can_spec(self, dec, pre):
+        if self.drafter is None or len(dec) != 1 or pre:
+            return False
+        r = dec[0]
+        # verify needs every row's far segment inside the GPU mirror (no host-RAM attention)
+        return self.st.pos[r.slot] + 8 <= self.st.gpu_ctx + self.cfg.window
+
+    def _spec_step(self, r):
+        from inkling import spec
+        if getattr(r, "kctl", None) is None:
+            r.kctl = spec.KController(kmax=self.a.spec_kmax)
+        s, p = r.slot, self.st.pos[r.slot]
+        K = r.force_k.pop(0) if getattr(r, "force_k", None) else r.kctl.choose()
+        K = min(K, max(0, r.max_tokens - r.generated - 1))
+        drafts = self.drafter.draft(s, r.last, p, K) if K else []
+        logits, b = self.model._decoder_for(self.st).verify(s, [r.last] + drafts)
+        n_acc, nxt = spec.accept(logits, drafts, r.temperature, r.top_p, r.gen or self.gen)
+        r.kctl.update(K, n_acc)
+        n = n_acc + 1
+        spec.commit(self.st, self.cfg, s, b, n, p)
+        self.drafter.store_context(s, spec.feats(b, self.drafter.taps, n, self.drafter.dev), p)
+        r.spec_steps = getattr(r, "spec_steps", 0) + 1
+        r.spec_tokens = getattr(r, "spec_tokens", 0) + n
+        emitted = 0
+        for t in drafts[:n_acc] + [nxt]:
+            emitted += 1
+            reason = self._emit(r, t)
+            if reason:
+                self._finish(r, reason)
+                break
+        return emitted
 
     def submit(self, r):
         self.stats["requests"] += 1
@@ -487,6 +557,11 @@ def warmup(e, lengths=(16, 40, 300, 2048)):
             r = Request([tok] * m, 3, 0.0, 1.0, False)
             r.rid, r.client = f"warmup-{m}", "startup"
             run([r])
+    if e.drafter is not None:  # speculative steps: draft/verify/commit graphs for every draft length
+        r = Request([tok] * 300, 2 * (e.a.spec_kmax + 1) ** 2 + 8, 0.0, 1.0, False)
+        r.rid, r.client = "warmup-spec", "startup"
+        r.force_k = [k for k in range(e.a.spec_kmax + 1) for _ in range(3)]
+        run([r])
     for k in range(2, e.a.slots + 1):       # concurrent decode: compile/capture each batch size once
         batch = [Request([tok] * 16, 8, 0.0, 1.0, False) for _ in range(k)]
         for i, r in enumerate(batch):
@@ -720,6 +795,10 @@ def main():
     ap.add_argument("--devs", default="1,0")
     ap.add_argument("--split", type=int, default=13)
     ap.add_argument("--threads", type=int, default=6)
+    ap.add_argument("--spec", action=argparse.BooleanOptionalAction, default=False,
+                    help="DSpark speculative decoding for a lone decoding stream")
+    ap.add_argument("--spec-kmax", type=int, default=4, help="longest draft (adaptive 0..kmax per step)")
+    ap.add_argument("--draft-ctx", type=int, default=1040, help="positions of context the drafter keeps per slot")
     ap.add_argument("--min-reuse", type=int, default=512,
                     help="shortest parked prefix worth reusing (and prompt length that gets a snapshot); 0 = off")
     a = ap.parse_args()

@@ -217,3 +217,24 @@ draft ~5 ms (backbone 2 ms, base logits over the 200K-row LM head 2.8 ms, Markov
 Projected tok/s: K=1 34.0, K=2 33.4, K=3 31.3, K=7 21.4 vs 32.3 plain -> at most +5% greedy, less with
 sampling. Not built further. It becomes worth it only if the per-row decode cost falls toward the expert floor
 (~6.8 ms) and the draft LM head is vocab-pruned (~0.5 ms): then K=2 ~ +20%.
+
+### 2026-11-28 02:40-05:00 decode: batched Triton attention, glue cuts, DSpark speculative decoding (built)
+| # | lever | result | verdict |
+|---|---|---|---|
+| 10 | one Triton decode-attention kernel per visit for all slots (ring + far mirror, bias, sink; INKLING_DECODE_ATTN=triton) replacing ~60 small kernels per slot | profile: B=1 31.4 -> 29.6 ms, B=2 41.1 -> 35.1, B=4 62.5 -> 47.4; bench c1 32.8 -> 34.6, c2 48.7 -> 56.2, c4 64.8 -> 82.9; drift KL 1.9e-4 (floor 1.3-2.5e-4) | accepted |
+| 11 | flash-decoding split (8 key splits + combine) | c1 34.6 -> 35.8, c2 56.2 -> 57.2, c4 flat; drift at 4K / 15K within floor | accepted |
+| 12 | decode positions index_select once per device per forward; message gate forget+gain as one matmul | c1 step 28.5 -> 27.9 ms | accepted |
+| 13 | expert GEMV num_stages sweep | NVFP4 250-270 GB/s (ALU bound), MXFP8 316-325 GB/s at any stage count | rejected (flat) |
+| 14 | DSpark verify path: Decoder.verify (T tokens of one slot on the decode graphs, nothing written; K/V and conv inputs stashed), spec.commit (accepted prefix -> ring/mirror/tails as CUDA graphs, host pool batched), drafter in two CUDA graphs, adaptive K 0..4 (spec.KController, measured costs) | tests/test_spec code prompt K=3: 36.2 -> 46-51 tok/s; served (bench dec_ab, median of 3): code 36.2 -> 46.9 (T=0) / 35.5 -> 44.7 (T=1), agent 36.3 -> 47.4 / 35.5 -> 43.3, prose 36.3 -> 34.8 / 35.5 -> 35.4 | accepted (`--spec`, serve.sh) |
+| 15 | draft vocab pruned to the first 64K ids (+ specials) | acceptance 2.47 -> 1.61 (ids are not frequency ranked enough) | rejected |
+| 16 | draft context ring 4096 -> 1040 positions | acceptance same or better (2.78 vs 2.53 on the code prompt), -150 MiB on cuda:0 | accepted |
+
+Spec costs VRAM (drafter 500 MiB + ring on cuda:0, Markov tables ~200 MiB on cuda:1). Prefill then lost 15% to
+1024-token chunks and allocator retries; fixed by sizing chunks to the largest multiple of 256 that fits (counting
+only a quarter of reserved-but-free memory) and releasing the cache once: prefill with spec 940-996 tok/s vs
+980-1000 without. Bugs found and fixed on the way: commit graphs on their own pool -> illegal address on replay
+(now share the decoder's pools); dropping every graph left a dead pool handle -> capture assert (pools reset when
+the last graph goes); VRAM guard sized for 2048 tokens on short prompts; sampled accept with K=0; a speculative
+step that commits past the stop token prevented parking (now parks with the snapshot).
+Gates on the spec build: chat, stream, tools, needle 35K (47 s), soak 4 x 35K (218 s): PASS; multi-turn reuse 3/3
+with passkeys; bench/workload: 0 errors, 0 OOM.

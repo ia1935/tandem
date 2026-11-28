@@ -20,16 +20,20 @@ BF = torch.bfloat16
 
 @triton.jit
 def _dec_attn(q_ptr, kr_ptr, vr_ptr, km_ptr, vm_ptr, rel_ptr, pos_ptr, slot_ptr, pm_ptr, pl_ptr, pa_ptr,
-              s_kr_s, s_kr_h, s_kr_j, s_km_s, s_km_h, s_km_j, W, ML, BPS, scale,
+              bk_ptr, bv_ptr, s_kr_s, s_kr_h, s_kr_j, s_km_s, s_km_h, s_km_j, W, ML, BPS, scale,
               NKV: tl.constexpr, REP: tl.constexpr, HD: tl.constexpr, EXT: tl.constexpr,
-              BN: tl.constexpr, SPLIT: tl.constexpr):
+              BN: tl.constexpr, SPLIT: tl.constexpr, VERIFY: tl.constexpr, LOCAL: tl.constexpr):
     """Program (row b, KV head h, split sp): online softmax over key blocks [sp*BPS, (sp+1)*BPS) of the key
-    space ring (W) + mirror (ML); writes the partial (m, l, acc) for _dec_combine."""
+    space ring (W) + mirror (ML); writes the partial (m, l, acc) for _dec_combine.
+    Decode: the ring already holds the row's token (newest position = p). VERIFY: rows b are consecutive tokens
+    p0+b of one slot, the ring is untouched (newest position p0-1) and split 0 also attends to the block's own
+    keys (bk/bv [rows, NKV, HD]) causally."""
     b = tl.program_id(0)
     h = tl.program_id(1)
     sp = tl.program_id(2)
     s = tl.load(slot_ptr + b).to(tl.int64)
     p = tl.load(pos_ptr + b).to(tl.int64)
+    pa = p - b - 1 if VERIFY else p                                     # newest position held by the ring
     r = tl.arange(0, 16)
     rmask = r < REP
     d_ar = tl.arange(0, HD)
@@ -38,7 +42,7 @@ def _dec_attn(q_ptr, kr_ptr, vr_ptr, km_ptr, vm_ptr, rel_ptr, pos_ptr, slot_ptr,
     m = tl.full([16], float("-inf"), dtype=tl.float32)
     l = tl.zeros([16], dtype=tl.float32)
     acc = tl.zeros([16, HD], dtype=tl.float32)
-    far = p - W                                                         # mirror positions <= far are far
+    far = pa - W                                                        # mirror positions <= far are far
     for blk in range(sp * BPS, (sp + 1) * BPS):
         j0 = blk * BN
         if j0 < W:                                                      # ring block, relative bias
@@ -46,11 +50,15 @@ def _dec_attn(q_ptr, kr_ptr, vr_ptr, km_ptr, vm_ptr, rel_ptr, pos_ptr, slot_ptr,
             base = s * s_kr_s + h * s_kr_h + j[:, None] * s_kr_j + d_ar[None, :]
             k = tl.load(kr_ptr + base)
             v = tl.load(vr_ptr + base)
-            dd = (p - j + W) % W                                        # distance of the position in slot j
+            kp = pa - (pa - j + W) % W                                  # position held by ring slot j
+            dd = p - kp
             bias = tl.load(rel_ptr + (b * NKV * REP + head[:, None]) * EXT + dd[None, :],
                            mask=rmask[:, None] & (dd[None, :] < EXT), other=0.0).to(tl.float32)
             sc = tl.dot(q, tl.trans(k)) * scale + bias
-            sc = tl.where(((p - dd) >= 0)[None, :], sc, float("-inf"))
+            ok = kp >= 0
+            if LOCAL:
+                ok = ok & (dd < W)
+            sc = tl.where(ok[None, :], sc, float("-inf"))
         else:                                                           # far mirror block, no bias
             j = j0 - W + tl.arange(0, BN)
             ok = (j <= far) & (j < ML)
@@ -66,6 +74,25 @@ def _dec_attn(q_ptr, kr_ptr, vr_ptr, km_ptr, vm_ptr, rel_ptr, pos_ptr, slot_ptr,
         l = l * a + tl.sum(pr, 1)
         acc = acc * a[:, None] + tl.dot(pr.to(tl.bfloat16), v)
         m = mn
+    if VERIFY:
+        if sp == 0:                                                     # the block itself, causal
+            c = tl.arange(0, 16)
+            okc = c <= b
+            base = (c[:, None] * NKV + h) * HD + d_ar[None, :]
+            k = tl.load(bk_ptr + base, mask=okc[:, None], other=0.0)
+            v = tl.load(bv_ptr + base, mask=okc[:, None], other=0.0)
+            dc = b - c
+            bias = tl.load(rel_ptr + (b * NKV * REP + head[:, None]) * EXT + dc[None, :],
+                           mask=rmask[:, None] & okc[None, :] & (dc[None, :] < EXT), other=0.0).to(tl.float32)
+            sc = tl.dot(q, tl.trans(k)) * scale + bias
+            sc = tl.where(okc[None, :], sc, float("-inf"))
+            mn = tl.maximum(m, tl.max(sc, 1))
+            ms = tl.where(mn == float("-inf"), 0.0, mn)
+            a = tl.exp(m - ms)
+            pr = tl.exp(sc - ms[:, None])
+            l = l * a + tl.sum(pr, 1)
+            acc = acc * a[:, None] + tl.dot(pr.to(tl.bfloat16), v)
+            m = mn
     o = ((b * NKV + h) * SPLIT + sp) * 16 + r
     tl.store(pm_ptr + o, m)
     tl.store(pl_ptr + o, l)
@@ -125,6 +152,24 @@ def attend_decode_batched(cfg, st, visit, idx, pos, q, k, v, rel, sink):
             Km.index_put_((idx[:, None], heads[None, :], wj[:, None]), k)
             Vm.index_put_((idx[:, None], heads[None, :], wj[:, None]), v)
             ml = min(st.gpu_ctx, getattr(st, "decode_mlen", st.gpu_ctx))
+    return _launch(q, Kr, Vr, Km, Vm, rel, sink, pos, idx, W, ml, nkv, False, not visit.is_global, None, None)
+
+
+def attend_verify(cfg, st, visit, idx, pos, q, k, v, rel, sink):
+    """T consecutive tokens of one slot (idx = slot repeated, pos = p0..p0+T-1), T <= 16: attends to the slot's
+    ring and far mirror as they are plus the block causally; writes nothing (spec.commit does)."""
+    nkv, W, vi = cfg.n_kv, cfg.window, visit.index
+    Kr, Vr = st.ring[vi]
+    ml, Km, Vm = 0, Kr, Vr
+    if visit.is_global and vi in st.mirror:
+        Km, Vm = st.mirror[vi]
+        ml = min(st.gpu_ctx, getattr(st, "decode_mlen", st.gpu_ctx))
+    return _launch(q, Kr, Vr, Km, Vm, rel, sink, pos, idx, W, ml, nkv, True, not visit.is_global,
+                   k.contiguous(), v.contiguous())
+
+
+def _launch(q, Kr, Vr, Km, Vm, rel, sink, pos, idx, W, ml, nkv, verify, local, bk, bv):
+    B, nh, hd = q.shape
     o = torch.empty_like(q)
     nblk = (W + ml) // BN
     bps = (nblk + SPLIT - 1) // SPLIT
@@ -133,9 +178,11 @@ def attend_decode_batched(cfg, st, visit, idx, pos, q, k, v, rel, sink):
     pa = torch.empty(B * nkv * SPLIT * 16, hd, dtype=torch.float32, device=q.device)
     with torch.cuda.device(q.device):
         _dec_attn[(B, nkv, SPLIT)](q.contiguous(), Kr, Vr, Km, Vm, rel.contiguous(), pos, idx, pm, pl, pa,
+                                   q if bk is None else bk, q if bv is None else bv,
                                    Kr.stride(0), Kr.stride(1), Kr.stride(2), Km.stride(0), Km.stride(1),
                                    Km.stride(2), W, ml, bps, hd ** -0.5, NKV=nkv, REP=nh // nkv, HD=hd,
-                                   EXT=rel.shape[-1], BN=BN, SPLIT=SPLIT, num_warps=4, num_stages=2)
+                                   EXT=rel.shape[-1], BN=BN, SPLIT=SPLIT, VERIFY=verify, LOCAL=local,
+                                   num_warps=4, num_stages=2)
         _dec_combine[(B, nkv)](pm, pl, pa, sink.contiguous(), o, NKV=nkv, REP=nh // nkv, HD=hd, SPLIT=SPLIT,
                                num_warps=4)
     return o

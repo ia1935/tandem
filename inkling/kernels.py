@@ -190,7 +190,10 @@ GEMV_CFG = {True: (_g[0], _g[1]), False: (_g[2], _g[3])}
 GEMV_BITS = _g[4]          # 0: exp2 decode, 1: fp32-bit decode, 2: fp16-bit decode + per-block scale (fast)
 
 
-def moe_gemv(m, x, x_idx, e_idx, BR=None, warps=None, bits=None):
+GEMV_STAGES = int(os.environ.get("INKLING_GEMV_STAGES", "3"))   # Triton's default
+
+
+def moe_gemv(m, x, x_idx, e_idx, BR=None, warps=None, bits=None, stages=None):
     """m: ExpertMatrix; x [N, K] bf16 contiguous; x_idx/e_idx int32 [P] -> fp32 [P, rows]."""
     br, wp = GEMV_CFG[m.nvfp4]
     BR, warps = BR or br, warps or wp
@@ -202,7 +205,7 @@ def moe_gemv(m, x, x_idx, e_idx, BR=None, warps=None, bits=None):
     with torch.cuda.device(x.device):
       _gemv[grid](codes, scale, fac, x, x_idx, e_idx, out, m.rows, m.cols,
                 codes.stride(0), codes.stride(1), scale.stride(0), scale.stride(1),
-                NVFP4=m.nvfp4, BR=BR, BK=BK, BITS=bits, num_warps=warps)
+                NVFP4=m.nvfp4, BR=BR, BK=BK, BITS=bits, num_warps=warps, num_stages=stages or GEMV_STAGES)
     return out
 
 

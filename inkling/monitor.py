@@ -146,7 +146,9 @@ class Monitor:
                          "used_gib": round((total - free) / 2**30, 2), "total_gib": round(total / 2**30, 2),
                          "torch_alloc_gib": round(torch.cuda.memory_allocated(dev) / 2**30, 2),
                          "torch_reserved_gib": round(torch.cuda.memory_reserved(dev) / 2**30, 2),
-                         "torch_peak_gib": round(torch.cuda.max_memory_allocated(dev) / 2**30, 2)})
+                         "torch_peak_gib": round(torch.cuda.max_memory_allocated(dev) / 2**30, 2),
+                         "alloc_retries": torch.cuda.memory_stats(dev).get("num_alloc_retries", 0),
+                         "device_allocs": torch.cuda.memory_stats(dev).get("num_device_alloc", 0)})
         mem = {}
         try:
             for line in open("/proc/meminfo"):

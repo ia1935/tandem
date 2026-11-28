@@ -18,4 +18,4 @@ export INKLING_CPU_SIMD=${INKLING_CPU_SIMD:-1} INKLING_ROWS_CONV=${INKLING_ROWS_
 export TORCHINDUCTOR_CACHE_DIR=${TORCHINDUCTOR_CACHE_DIR:-$HOME/inkling/cache/inductor}
 export TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-$HOME/inkling/cache/triton}
 exec python -m inkling.server --host 127.0.0.1 --port "$PORT" --slots 4 --pool-tokens 2000000 \
-  --max-model-len 1048576 --gpu-ctx 16384 --kv int8 --graphs "$@"
+  --max-model-len 1048576 --gpu-ctx 16384 --kv int8 --graphs --spec "$@"
