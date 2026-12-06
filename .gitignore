@@ -9,3 +9,6 @@ runs/
 .venv/
 build/
 *.so
+
+# Internal agent rules (never published)
+AGENTS.md
