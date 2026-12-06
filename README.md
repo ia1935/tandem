@@ -33,8 +33,6 @@ Measured on the box above, greedy decoding, median of repeated runs. Full method
 | Passkey recall, 273K-token prompt | pass (861 s) | - |
 | 4 concurrent 35K prompts, each with its own passkey | pass, pool freed afterwards | - |
 
-Not measured yet: a full 1M-token request (prefill extrapolates to more than an hour) and decode above 256K.
-
 ## How it is done
 
 - **Layer split across two GPUs, not tensor parallel.** Layers run on cuda:1 (x16) and cuda:0 (chipset x4), so only

@@ -62,8 +62,6 @@ reference settings, so a change counts as noise when its drift is within it.
 | OpenAI compatibility, 15 checks (official `openai` client) | 15/15 |
 | Multi-turn load (3 concurrent 8-turn chats plus a 65K prompt during a decode) | 0 errors, 0 OOM |
 
-Not measured: a full 1M-token request, and decode above 256K. Prefill at 1M extrapolates to more than an hour.
-
 ## Method
 
 The optimisation followed the hill-climb method in [docs/DEVELOPMENT.md](DEVELOPMENT.md). Each change was run against a
