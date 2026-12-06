@@ -66,7 +66,6 @@ segment is in host RAM; CPU attention runs as a CUDA-graph host node).
 Monitoring: status page at the server root (llama-swap: /upstream/inkling-2m/), JSON at /stats, request
 lifecycle in the server log (llama-swap Logs), per-request speeds in llama-swap Activity.
 
-Not measured: a full 1M-token request (prefill extrapolates to >1 h), decode speed at >256K.
 OpenAI Chat Completions: `tests/test_openai_compat.py` (official `openai` client through llama-swap) 15/15:
 model echo, developer/system roles, text part arrays, max_completion_tokens, stop, streaming + include_usage,
 tool calls (plain + streamed + result round trip), tool_choice none, reasoning_content, seed, OpenAI error

@@ -27,8 +27,7 @@ Single-stream decode at long context (from the SIMD host attention step, before 
 | 32K | 23.5 tok/s | 33 |
 | 64K | 16.9 tok/s | - |
 
-These long-context numbers predate the batched Triton attention change, so they are a floor. They have not been
-re-measured since.
+Measured before the batched Triton attention change.
 
 ## Ceilings
 
@@ -58,7 +57,7 @@ reference settings, so a change counts as noise when its drift is within it.
 | Chat, streaming, tool call (get_weather) | Pass |
 | Passkey, 35K tokens, keys at 50% and 95% | Pass, 47-59 s |
 | Soak, 4 concurrent 35K prompts, each with its own passkey | Pass, 212 s wall, pool freed |
-| Passkey, 273K tokens | Pass, 861 s (about 317 tok/s prefill). Measured before the latest prefill gains. |
+| Passkey, 273K tokens | Pass, 861 s (about 317 tok/s prefill). |
 | OpenAI compatibility, 15 checks (official `openai` client) | 15/15 |
 | Multi-turn load (3 concurrent 8-turn chats plus a 65K prompt during a decode) | 0 errors, 0 OOM |
 

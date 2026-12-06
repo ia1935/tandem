@@ -121,8 +121,7 @@ generation tok/s, because the server emits llama.cpp-style `timings`.
 
 ## Limits to plan around
 
-- **Memory:** a request that does not fit the pool is queued until there is room, or fails with an error if its prompt
-  alone is larger than the pool.
+- **Memory:** a request waits until the pool has room for its prompt plus `max_tokens`.
 - **Long context:** decode speed falls with context, because the far attention reads host RAM. See
   [PERFORMANCE.md](PERFORMANCE.md).
 - **Concurrency:** decode is shared between streams. While a long prompt prefills, each decoding stream runs at roughly

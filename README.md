@@ -95,7 +95,7 @@ endpoints are in [docs/SERVING.md](docs/SERVING.md).
 - Not supported: `n > 1`, image input, `logprobs`, forced `tool_choice`. Thinking is always on; `reasoning_effort` controls it.
 - Tuned for this box. The layer split, the GPU window and the pool size are set for 2x 12 GB and 62 GB of RAM.
   Other hardware needs its own settings and measurements.
-- Speed at long context is bounded by DDR4 bandwidth (about 40 GB/s). No software change removes that limit here.
+- Long-context decode is bounded by host RAM bandwidth (about 40 GB/s on this box).
 
 ## License
 
