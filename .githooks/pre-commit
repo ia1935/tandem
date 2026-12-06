@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Blocks commits to main and staged personal data. Enable per clone:
+#   git config core.hooksPath .githooks
+set -euo pipefail
+
+branch=$(git symbolic-ref --short HEAD 2>/dev/null || echo "")
+if [ "$branch" = "main" ] && [ "${ALLOW_MAIN_COMMIT:-}" != "1" ]; then
+  echo "pre-commit: commits to main are blocked. Use a branch: git switch -c <name>" >&2
+  exit 1
+fi
+
+pii='[A-Za-z0-9._%+-]+@(gmail|outlook|yahoo|hotmail|icloud)\.[a-z]+|(^|[^0-9.])100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+|/home/[a-z]|/Users/[a-z]'
+if git diff --cached -U0 | grep -E '^\+' | grep -E "$pii"; then
+  echo "pre-commit: possible personal data in the staged lines above" >&2
+  exit 1
+fi
