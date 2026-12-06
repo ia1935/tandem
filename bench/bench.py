@@ -22,7 +22,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 def preflight():
     try:
-        running = json.loads(urllib.request.urlopen("http://<pc-ip>:8080/running", timeout=5).read())
+        swap = os.environ.get("INKLING_SWAP_URL", "http://127.0.0.1:8080")
+        running = json.loads(urllib.request.urlopen(f"{swap}/running", timeout=5).read())
         if running.get("running"):
             sys.exit(f"refusing: llama-swap has a model loaded: {running}")
     except OSError as e:

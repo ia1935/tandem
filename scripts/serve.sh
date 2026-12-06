@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Launch the OpenAI-compatible server on the PC. Usage: scripts/serve.sh [PORT] [extra server args...]
-# Suitable as a llama-swap cmd:  /bin/bash /home/<user>/inkling/engine/scripts/serve.sh ${PORT}
+# Suitable as a llama-swap cmd:  /bin/bash /path/to/inkling/engine/scripts/serve.sh ${PORT}
 set -euo pipefail
 PORT=${1:-5902}; shift || true
 cd "$(dirname "$0")/.."

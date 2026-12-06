@@ -1,16 +1,17 @@
 """OpenAI Chat Completions compatibility, driven by the official `openai` client (Mac -> llama-swap -> engine).
 
-  .venv/bin/python -m tests.test_openai_compat [--base http://<pc-ip>:8080/v1] [--model inkling-2m]
+  .venv/bin/python -m tests.test_openai_compat [--base $INKLING_BASE] [--model inkling-2m]
 """
 import argparse
 import json
+import os
 import sys
 import traceback
 
 import openai
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--base", default="http://<pc-ip>:8080/v1")
+ap.add_argument("--base", default=os.environ.get("INKLING_BASE", "http://127.0.0.1:8080/v1"))
 ap.add_argument("--model", default="inkling-2m")
 a = ap.parse_args()
 c = openai.OpenAI(base_url=a.base, api_key="none", timeout=600)
