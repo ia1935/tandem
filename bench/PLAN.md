@@ -1,4 +1,4 @@
-# Hill-climb log: inkling-engine on the AI PC
+# Hill-climb log: Tandem on the AI PC
 
 Method: `inference-optimisation` skill. One change per experiment, control/candidate/control, medians of 6
 decode samples (48 tokens each, greedy, ~300-token prompts), prefill median of 2 unique prompts.

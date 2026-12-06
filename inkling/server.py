@@ -613,7 +613,7 @@ class Handler(BaseHTTPRequestHandler):
                              "pool_free_tokens": (e.pool.n_pages - sum(e.reserved.values())) * e.pool.page,
                              "pool_tokens": e.pool.tokens, **e.stats})
         elif self.path == "/v1/models":
-            self._json(200, {"object": "list", "data": [{"id": MODEL_ID, "object": "model", "created": 0, "owned_by": "inkling-engine",
+            self._json(200, {"object": "list", "data": [{"id": MODEL_ID, "object": "model", "created": 0, "owned_by": "tandem",
                                                          "max_model_len": ENGINE.a.max_model_len}]})
         else:
             self._err(404, "not found", "not_found_error")

@@ -1,4 +1,4 @@
-# inkling-engine: Inkling 2 Mini on 2x RTX 3060 with a RAM-backed KV pool
+# Tandem: Inkling 2 Mini on 2x RTX 3060 with a RAM-backed KV pool
 
 Goal: serve thinkingmachines/Inkling-2-Mini (original NVFP4/MXFP8 checkpoint, no GGUF)
 with a shared 1.5–2M-token KV pool across up to 4 streams, OpenAI-compatible API.

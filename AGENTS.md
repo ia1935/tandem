@@ -1,4 +1,4 @@
-# inkling-engine
+# Tandem
 
 Custom inference engine for Inkling 2 Mini on the 2x RTX 3060 PC. Design: DESIGN.md.
 
