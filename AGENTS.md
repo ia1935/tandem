@@ -4,7 +4,9 @@ Custom inference engine for Inkling 2 Mini on the 2x RTX 3060 PC. Design: DESIGN
 
 ## Workflow
 - Write code on the Mac (this repo). Deploy to the PC with `scripts/deploy.sh`; run/test there.
-- Commit often: one small commit per working step, push to origin/main after each.
+- Never commit to main. main is protected on GitHub (PR only, no force-push or delete). Work on a branch (`git switch -c <name>`), commit small steps, push the branch, open a PR, merge it.
+- Enable the local guard once per clone: `git config core.hooksPath .githooks`. It blocks commits to main and staged personal data (email addresses, Tailscale IPs, `/home/` or `/Users/` paths).
+- Never add personal data: use the GitHub noreply email (`176711053+ia1935@users.noreply.github.com`), and placeholders for hosts and paths.
 - Never commit checkpoints, weights, logs, or tokens.
 
 ## PC (GPU box; ssh host in `$INKLING_HOST`)
